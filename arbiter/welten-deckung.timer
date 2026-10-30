@@ -1,0 +1,13 @@
+[Unit]
+Description=Welt-Sicherungs-Muster taeglich pruefen (vor dem Nachtlauf)
+
+[Timer]
+# 02:45, also vor dem restic-Lauf um 03:30 und dem Welt-Nachtlauf in seinem Pre-Hook.
+# Die Reihenfolge ist Absicht: wer morgens eine Meldung liest, kann die Muster richten,
+# bevor der naechste Satz mit der Luecke geschrieben wird.
+OnCalendar=*-*-* 02:45:00
+Persistent=true
+AccuracySec=5m
+
+[Install]
+WantedBy=timers.target

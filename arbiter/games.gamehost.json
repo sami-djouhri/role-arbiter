@@ -1,0 +1,593 @@
+{
+  "_comment": "On-Demand-Registry fuer den Spiele-VPS (192.0.2.10). Anders als auf Node .18 stecken die Spiele hier NICHT in LXCs, sondern laufen host-nativ neben dem Arbiter: kind 'systemd', kein ctid, Proben gegen 127.0.0.1. Und anders als dort duerfen mehrere gleichzeitig laufen: die Bremse ist min_free_mb je Spiel, nicht mehr die Exklusivitaet. ram_mb ist der gemessene Bedarf (systemctl show -p MemoryCurrent, 2026-08-22) und zaehlt in den ersten 180 s nach einem Start mit, solange er im freien Speicher noch nicht sichtbar ist. idle_timeout_s: 0 = immer-online, >0 = Sekunden leer NACH Nutzung -> Stop.",
+  "games": [
+    {
+      "_note": "DayZ war bis zum 2026-08-23 der einzige Dauerlaeufer (idle_timeout_s=0). Begruendung damals: wer ihn schlafen legt, kann ihn ueber die Serverliste nicht wecken. Das stimmte, war aber kein Naturgesetz: es fehlte schlicht der Platzhalter, den Valheim/Zomboid/Avorion laengst hatten. Mit game-gateway-dayz bleibt er im DZSA-/Steam-Browser sichtbar (Name + ' [schlaeft - /game im Discord]'), inklusive Mod-Liste aus der RULES-Antwort, die DZSA zum Vorladen braucht. Anlass: mit 5,7 GiB ist er das mit Abstand schwerste Spiel, hatte aber seit ~14.08. null Beitritte, ein Drittel des Wirts fuer nichts. Boot dauert 2-3 min: wer joint, muss vorher wecken (Discord/Clan-Seite), sonst laeuft er in einen Timeout. Multi-Welten (seit 2026-10-11): die instanceId ist der Teil, der die Welten wirklich trennt, denn DayZ legt den Spielstand unter mpmissions/<karte>/storage_<instanceId> ab. Zwei Welten auf derselben Karte mit gleicher instanceId teilten sich den Spielstand und ueberschrieben einander, ohne Fehlermeldung, weil genau das die normale Mechanik ist. ensure-world-dayz.sh sucht die naechste freie Nummer aus den vorhandenen Configs statt sie aus der ID zu berechnen: ein Hash kann kollidieren, eine Bestandsaufnahme nicht. Die Bestandswelt behaelt serverDZ.cfg, profiles/ und instanceId 1. mpmissions steht bewusst in den GETEILTEN items, obwohl dort die Weltstaende aller Welten liegen: ein Welt-Tar ohne Spielstand waere wertlos, und das Muster kann die instanceId nicht kennen. Die Redundanz (jedes Tar traegt alle Staende) ist der Preis dafuer und bei 240 GB frei tragbar.",
+      "name": "dayz",
+      "kind": "systemd",
+      "service": "dayz-server",
+      "greeter_service": "game-gateway-dayz",
+      "multi_world": true,
+      "default_world": "chernarus",
+      "world_script": "/usr/local/bin/ensure-world-dayz.sh",
+      "probe": {
+        "type": "a2s",
+        "ip": "127.0.0.1",
+        "port": 27016
+      },
+      "min_free_mb": 6000,
+      "ram_mb": 5800,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/dayz/dayz-server",
+        "items": [
+          "mpmissions",
+          "keys",
+          "battleye",
+          "serverDZ.cfg",
+          "profiles"
+        ],
+        "world_items": [
+          "serverDZ-{w}.cfg",
+          "profiles-{w}"
+        ],
+        "deckung_ignorieren": [
+          "profiles/*",
+          "mpmissions/*"
+        ],
+        "_deckung_note": "Die geteilten items decken mpmissions und profiles komplett ab; einzelne Pfade darin tragen zufaellig den Weltnamen (Logdateien, Karten-Unterordner) und sind damit bereits gesichert.",
+        "geheim": [
+          {
+            "datei": "serverDZ*.cfg",
+            "format": "quoted",
+            "schluessel": ["password", "passwordAdmin"],
+            "_note": "password = Beitritt (dasselbe wie bei allen anderen Spielen), passwordAdmin = Admin/RCon. Format ist KEY = \"wert\";  // Kommentar -- der Kommentar bleibt stehen."
+          }
+        ]
+      },
+      "update": {
+        "kind": "steam",
+        "appid": 223350,
+        "anonym": false,
+        "user": "dayz",
+        "dir": "/home/dayz/dayz-server",
+        "hinweis": "App 223350 laedt nicht anonym: SteamCMD verlangt ein Konto, das DayZ besitzt, samt Steam-Guard-Code. Das ist kein Hindernis, das ein Werkzeug umgehen kann, sondern ein Schritt, den ein Mensch einmal tun muss. Bis dahin bleibt der Server auf seinem Build stehen, und wer mit aktuellem Client beitreten will, wird abgewiesen.",
+        "welt_hinweis": "Multi-Welten (seit 2026-10-11): die Server-Dateien bringen DREI Karten mit, benutzt wurde eine. Eine Welt-ID livonia* bekommt dayzOffline.enoch, sakhal* bekommt dayzOffline.sakhal, alles andere chernarusplus. ⚠️ Beide sind DLC-Karten: der Server braucht nichts weiter, aber jeder SPIELER braucht das DLC, sonst wird er beim Beitritt abgewiesen."
+      },
+      "ansage": {
+        "_note": "Kein Konsolenkanal (Valheim: keine Konsole; DayZ: kein RCON eingerichtet). Bei Heilung und Einspielen wird nur gespeichert und neu gestartet."
+      }
+    },
+    {
+      "_note": "Vanilla-/tModLoader-Terraria hat KEIN Query-Protokoll -> tcp-conn zaehlt die ESTABLISHED-Verbindungen auf 7777 (eine je Spieler) = echte Spielerzahl. greeter_service teilt sich den Port mit dem echten Server (nie gleichzeitig): schlaeft er, zeigt der Greeter ein Terraria-Kick-Paket 'wird gestartet' und weckt ihn. Der Arbiter stoppt ihn VOR game_start und startet ihn NACH game_stop. mods-backup/ haelt die aktiv geladenen .tmod-Binaries: ohne sie waere die Welt in Jahren nicht mehr ladbar.",
+      "name": "terraria",
+      "kind": "systemd",
+      "service": "terraria-server",
+      "multi_world": true,
+      "default_world": "greenleaf",
+      "world_script": "/usr/local/bin/ensure-world-terraria.sh",
+      "greeter_service": "terraria-greeter",
+      "probe": {
+        "type": "tcp-conn",
+        "ip": "127.0.0.1",
+        "port": 7777
+      },
+      "min_free_mb": 2000,
+      "ram_mb": 1600,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/terraria",
+        "pre_cmd": "/usr/local/bin/mods-snapshot.sh",
+        "items": [
+          "Mods",
+          "mods-backup",
+          "serverconfig.txt"
+        ],
+        "world_items": [
+          "Worlds/{W}.*",
+          "serverconfig-{w}.txt"
+        ],
+        "validate": [
+          {
+            "path": "Worlds/{W}.wld",
+            "min_bytes": 4000000,
+            "magic": "relogic",
+            "magic_offset": 4,
+            "tail_contains": "{W}"
+          },
+          {
+            "path": "Worlds/{W}.twld",
+            "min_bytes": 1000,
+            "gzip_ok": true
+          }
+        ],
+        "deckung_ignorieren": [
+          "serverconfig-{w}.txt.vor-*",
+          "Worlds/{W}.wld.pre*"
+        ],
+        "_deckung_note": "Von Hand abgelegte Altstaende (serverconfig-...vor-<datum>, Worlds/...pre<version>). world_items steht bewusst auf Worlds/{W}.* und nicht auf .wld*/.twld*: am 2026-10-11 fiel so eine Mod-Datendatei Greenleaf.ms.audit (55 KB, beim Spielen geschrieben) durch jedes Muster. Ein Mod kann jederzeit eine weitere Begleitdatei anlegen, und eine Aufzaehlung von Endungen hinkt dann nach.",
+        "geheim": [
+          {
+            "datei": "*serverconfig*.txt",
+            "format": "ini",
+            "schluessel": ["password"],
+            "_note": "Das Muster deckt beide Dateien mit einem Eintrag ab: die geteilte serverconfig.txt aus items und die serverconfig-<welt>.txt aus world_items. 'secure=1' daneben ist kein Zugangsdatum und bleibt."
+          }
+        ]
+      },
+      "update": {
+        "kind": "manuell",
+        "hinweis": "tModLoader kommt nicht ueber SteamCMD (kein appmanifest) und hat keine Versions-API. Sein Stand haengt an der Mod-Liste und wird beim Mod-Pflegen mitgezogen: /home/terraria/manage-tModLoaderServer.sh, danach mods-snapshot.sh. Zuletzt von Hand gemacht am 2026-10-02 (pre-tml-update-20261002 daneben, davor 2026-09-01). Die MODS dagegen haben einen Weg: 'spiel-aktualisieren terraria --mods --live'.",
+        "mods": {
+          "kind": "workshop",
+          "appid": 1281930,
+          "user": "terraria",
+          "steamcmd": "/home/terraria/steamcmd/steamcmd.sh",
+          "install_dir": "/home/terraria",
+          "liste": "/home/terraria/Mods/install.txt",
+          "acf": "/home/terraria/steamapps/workshop/appworkshop_1281930.acf",
+          "_note": "tModLoader laedt seine Mods NICHT beim Serverstart nach, sondern nimmt den lokalen Workshop-Cache. Ohne diesen Weg altern sie still: gemessen am 2026-09-19 lag Recipe Browser 292 Tage zurueck. Geladen wird anonym (tModLoader ist frei), derselbe Aufruf, den manage-tModLoaderServer.sh benutzt. Project Zomboid braucht das NICHT: sein Server prueft die WorkshopItems bei jedem Start selbst, weshalb dort auch nichts zurueckliegt."
+        }
+      },
+      "ansage": {
+        "art": "fifo",
+        "pfad": "/home/terraria/server.in",
+        "befehl": "say {text}",
+        "_note": "Konsolen-Pipe, die start.sh mit 3<> offen haelt (seit 2026-10-04, vorher stdin=/dev/null)."
+      }
+    },
+    {
+      "_note": "Zweite Terraria-Instanz (seit 2026-10-11), laeuft PARALLEL zu Greenleaf, nicht im Wechsel. Darum ein eigener Eintrag: multi_world tauscht die aktive Welt EINER Instanz, es startet keine zweite. Gleiche tModLoader-Installation, gleiches Mod-Set (Mods/enabled.json) und gleiches Join-Passwort; eigene Config, Welt und Konsolen-Pipe unter /home/terraria/wildwuchs, Port 7778. Large/Classic. start-wildwuchs.sh ruft ScriptCaller.sh direkt, weil das manage-Skript fest serverconfig.txt laedt, und die gehoert Greenleaf. tModLoader weicht beim zweiten Prozess selbst auf server2.log aus (gemessen). Mods-Sicherung (mods-backup) liegt beim Eintrag terraria. Seit 2026-10-11 kann auch DIESE Instanz mehrere Welten, mit eigenem Skript ensure-world-wildwuchs.sh. Das ist bewusst kein Schalter an ensure-world.sh: jenes schreibt /home/terraria/serverconfig.txt, und die gehoert der ersten Instanz. Ein gemeinsames Skript mit Pfad-Argument waere eine Stelle, an der ein vergessenes Argument die laufende Greenleaf-Welt auf eine Wildwuchs-Welt umstellt. Zwei Skripte koennen das nicht. Die Welt-Dateien liegen unter wildwuchs/ und nicht in Worlds/: dort liegen die der ersten Instanz, und gleiche Welt-IDs auf beiden Instanzen wuerden sich sonst gegenseitig ueberschreiben. Damit traegt das Haus zwei Arten von Mehrwelt gleichzeitig: parallel (zwei Instanzen, zwei Ports) und im Wechsel (eine Instanz, mehrere Welten).",
+      "name": "terraria-wildwuchs",
+      "kind": "systemd",
+      "service": "terraria-wildwuchs",
+      "greeter_service": "terraria-wildwuchs-greeter",
+      "multi_world": true,
+      "default_world": "wildwuchs",
+      "world_script": "/usr/local/bin/ensure-world-wildwuchs.sh",
+      "probe": {
+        "type": "tcp-conn",
+        "ip": "127.0.0.1",
+        "port": 7778
+      },
+      "min_free_mb": 2000,
+      "ram_mb": 1600,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/terraria",
+        "items": [],
+        "world_items": [
+          "wildwuchs/{W}.*",
+          "wildwuchs/serverconfig-{w}.txt"
+        ],
+        "validate": [
+          {
+            "path": "wildwuchs/{W}.wld",
+            "min_bytes": 4000000,
+            "magic": "relogic",
+            "magic_offset": 4,
+            "tail_contains": "{W}"
+          },
+          {
+            "path": "wildwuchs/{W}.twld",
+            "min_bytes": 1000,
+            "gzip_ok": true
+          }
+        ],
+        "deckung_ignorieren": [
+          "wildwuchs/serverconfig-{w}.txt.vor-*"
+        ],
+        "_deckung_note": "wie bei terraria: {W}.* erfasst auch Mod-Begleitdateien",
+        "geheim": [
+          {
+            "datei": "*serverconfig*.txt",
+            "format": "ini",
+            "schluessel": ["password"]
+          }
+        ]
+      },
+      "update": {
+        "kind": "manuell",
+        "hinweis": "tModLoader und Mods teilt diese Instanz mit terraria. Nach spiel-aktualisieren terraria --mods oder einem tModLoader-Update auch diese Instanz neu starten, sonst laeuft sie mit dem alten Mod-Stand und Clients mit neuem Stand werden abgewiesen."
+      },
+      "ansage": {
+        "art": "fifo",
+        "pfad": "/home/terraria/wildwuchs/server.in",
+        "befehl": "say {text}"
+      }
+    },
+    {
+      "_note": "Dritte Terraria-Instanz (seit 2026-10-13), und die erste mit einem EIGENEN Mod-Satz. Das ist der Unterschied zu terraria-wildwuchs: bei tModLoader haengt das Mod-Set am -tmlsavedirectory, nicht an der Welt. Die beiden Thorium-Instanzen (7777, 7778) teilen deshalb /home/terraria, und genau darum nimmt ein Spieler seinen Charakter zwischen ihnen mit. Diese Instanz hat /home/terraria/calamity, also eigene Mods, eigene Welten und, durch SSC, eigene Charaktere. Der Workshop-Cache bleibt geteilt (ein Download fuer alle). SSC (Server Side Characters) ist hier Pflicht und kein Komfort: ohne ihn bringt jeder Spieler seinen lokalen Charakter mit, tModLoader uebernimmt beim Beitritt die Mod-Liste des Servers, und ein Thorium-Charakter verliert dabei alle Thorium-Items, alle Vanilla-Items in Mod-Slots (Fargo-Taschen, Magic-Storage-Faecher) und seine Mod-Konfiguration. Dauerhaft und ohne Rueckfrage. Das passiert auf dem CLIENT, BEVOR der Server den Spieler sieht: ein serverseitiger Waechter koennte es melden, aber nicht verhindern. Deshalb SSC statt Waechter, und deshalb prueft start-calamity.sh vor jedem Start, dass SSC im Mod-Satz steht. Expert (difficulty=1), nicht Classic: Calamity ist fuer Expert und Master balanciert, im Classic fehlen Mechaniken, auf die der Mod baut.",
+      "name": "terraria-calamity",
+      "kind": "systemd",
+      "service": "terraria-calamity",
+      "greeter_service": "terraria-calamity-greeter",
+      "multi_world": true,
+      "default_world": "calamity",
+      "world_script": "/usr/local/bin/ensure-world-calamity.sh",
+      "probe": {
+        "type": "tcp-conn",
+        "ip": "127.0.0.1",
+        "port": 7780
+      },
+      "min_free_mb": 2500,
+      "ram_mb": 2000,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/terraria/calamity",
+        "_pre_cmd_note": "Schreibt Mods/MANIFEST.txt mit Workshop-ID und Fassung je Mod dieses Satzes, bevor getart wird. Bis 2026-10-15 gab es das hier nicht: mods-snapshot.sh ist auf /home/terraria hartkodiert, also auf den Thorium-Satz, und calamity/Mods enthielt nur die enabled.json. Die nennt NAMEN, keine Fassungen. Die .tmod-Binaries liegen hier bewusst nicht im Tar (CalamityMod und seine Musik wiegen zusammen 308 MB gegen 14 MB Welt-Tar), sie stecken im restic-Satz von /home -- aber der Workshop-Cache haelt bis zu fuenf Fassungen je Mod nebeneinander und sagt nicht, welche die Welt geschrieben hat. Genau das ist das Manifest: ein KB, das die Frage in zwei Jahren beantwortet.",
+        "pre_cmd": "/usr/local/bin/terraria-modsatz --manifest terraria-calamity",
+        "items": [
+          "Mods"
+        ],
+        "world_items": [
+          "Worlds/{W}.*",
+          "serverconfig-{w}.txt",
+          "SSC"
+        ],
+        "validate": [
+          {
+            "path": "Worlds/{W}.wld",
+            "min_bytes": 4000000,
+            "magic": "relogic",
+            "magic_offset": 4,
+            "tail_contains": "{W}"
+          },
+          {
+            "path": "Worlds/{W}.twld",
+            "min_bytes": 1000,
+            "gzip_ok": true
+          }
+        ],
+        "deckung_ignorieren": [
+          "Worlds/{W}.wld.bak*",
+          "Worlds/{W}.twld.bak*",
+          "serverconfig-{w}.txt.vor-*",
+          "Players/*"
+        ],
+        "_deckung_note": "Mods/ steht in den geteilten items, weil enabled.json den Mod-Satz festhaelt, mit dem die Welten gespeichert wurden: ohne ihn waere eine Welt in Jahren nicht mehr ladbar, dieselbe Begruendung wie mods-backup bei terraria. SSC/ liegt in world_items, dort halten die serverseitigen Charaktere. ⚠️ Die .tmod-Binaries selbst sind NICHT dabei (1,3 GB geteilter Workshop-Cache, liegt im restic-Satz von /home).",
+        "geheim": [
+          {
+            "datei": "*serverconfig*.txt",
+            "format": "ini",
+            "schluessel": ["password"]
+          }
+        ]
+      },
+      "update": {
+        "kind": "manuell",
+        "hinweis": "tModLoader und den Workshop-Cache teilt diese Instanz mit terraria. Nach 'spiel-aktualisieren terraria --mods' oder einem tModLoader-Update auch diese Instanz neu starten. Ihr Mod-SATZ ist aber eigenstaendig: er steht in calamity/Mods/enabled.json und wird von jenem Lauf NICHT angefasst. Wer hier einen Mod dazuschaltet, ergaenzt zuerst /home/terraria/Mods/install.txt (laedt ihn in den geteilten Cache) und dann diese enabled.json (aktiviert ihn nur hier)."
+      },
+      "ansage": {
+        "art": "fifo",
+        "pfad": "/home/terraria/calamity/server.in",
+        "befehl": "say {text}"
+      }
+    },
+    {
+      "_note": "Valheim antwortet auf Steam-A2S nur, wenn der Server mit '-public 1' laeuft (auf .18 verifiziert). Query-Port 2457 ist getrennt vom Spielport 2456. Der Full-Tunnel ueber netcup ist mit dem Umzug entfallen: der VPS steht selbst im Netz, die Heim-IP ist gar nicht mehr im Spiel. Schlaeft der Server, verschwindet er aus der Steam-Serverliste, fuer Spieler nicht von einem kaputten Server zu unterscheiden. game-gateway-valheim haelt ihn deshalb sichtbar: es beantwortet A2S aus einem Cache (/var/lib/game-gateway/valheim.bin, einmal bei laufendem Server gefuellt) und haengt ' [schlaeft - /game im Discord]' an den Namen. Platzhalter und echter Server teilen sich den Query-Port 2457 und duerfen nie gleichzeitig laufen: systemd erzwingt das per Conflicts=, die Reihenfolge macht der Arbiter ueber dieses Feld. Multi-Welten (seit 2026-10-11) ist hier der einfachste Fall im Haus: Valheim legt eine fehlende Welt beim Start selbst an, Seed aus dem Namen, keine Vorlage und kein Erzeugungslauf. ensure-world-valheim.sh schreibt nur /etc/valheim/world.env (VALHEIM_WORLD + VALHEIM_SERVERNAME), das die Unit expandiert. Der Servername traegt die Welt NUR bei einer Zweitwelt: der Platzhalter beantwortet A2S aus einem einmal gefuellten Cache, bei der Vorgabewelt stimmt der angezeigte Name damit exakt. Der Weltname auf der Platte beginnt gross (Greenleaf), die Welt-ID ist klein: dafuer steht {W} in den world_items. items ist leer, weil es bei Valheim keinen geteilten Teil gibt, die Welt ist alles. Die Welt ist ein VERZEICHNIS, keine Datei: gemessen am 2026-10-11 liegt der aktive Stand als worlds_local/Greenleaf/ mit _main.2.db2 + _main.2.fwl2 + Chunk-Dateien, und Greenleaf.db gibt es nur noch als .old vom 2026-08-22 plus _backup_*-Staende. Valheim hat das Format also unterwegs umgestellt. Die Muster decken beide Formen ab, damit eine aeltere Welt nicht durchfaellt. Und deshalb steht hier bewusst KEIN validate-Block: eine Pruefung muesste auf _main.2.db2 zeigen, und die 2 darin ist eine Formatversion. Sie waere genau dann falsch, wenn Valheim das naechste Mal umstellt, und dann wuerde der Nachtlauf abbrechen statt zu sichern. Es tragen der Schrumpf-Schutz (shrink_max_pct) und die Leermengen-Pruefung, die ein Tar ohne jeden Treffer gar nicht erst schreibt.",
+      "name": "valheim",
+      "kind": "systemd",
+      "service": "valheim-server",
+      "multi_world": true,
+      "default_world": "greenleaf",
+      "world_script": "/usr/local/bin/ensure-world-valheim.sh",
+      "probe": {
+        "type": "a2s",
+        "ip": "127.0.0.1",
+        "port": 2457
+      },
+      "min_free_mb": 2500,
+      "ram_mb": 2000,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/valheim/data",
+        "items": [],
+        "world_items": [
+          "worlds_local/{W}",
+          "worlds_local/{W}.db*",
+          "worlds_local/{W}.fwl*"
+        ],
+        "deckung_ignorieren": [
+          "worlds_local/{W}_backup_*",
+          "worlds_local/{W}.db.old",
+          "worlds_local/{W}.fwl.old"
+        ],
+        "_deckung_note": "Valheim legt eigene Sicherungen an (_backup_auto-* bei jedem Start, _backup_* beim Update) und laesst beim Formatwechsel .db.old/.fwl.old liegen. Die Muster oben erfassen sie teils mit, in die Deckungspruefung gehoeren sie nicht: sie sind Altstaende, keine Luecke."
+      },
+      "greeter_service": "game-gateway-valheim",
+      "update": {
+        "kind": "steam",
+        "appid": 896660,
+        "anonym": true,
+        "user": "valheim",
+        "steamcmd": "/home/valheim/steamcmd/steamcmd.sh",
+        "dir": "/home/valheim/valheim-server"
+      },
+      "ansage": {
+        "_note": "Kein Konsolenkanal (Valheim: keine Konsole; DayZ: kein RCON eingerichtet). Bei Heilung und Einspielen wird nur gespeichert und neu gestartet."
+      }
+    },
+    {
+      "_note": "Factorio spricht UDP, kennt aber RCON: '/players online' liefert die echte Spielerzahl. Das RCON-Passwort wird zur Laufzeit aus /etc/factorio/rcon.env gelesen, steht also nie hier oder im Repo. auto_pause haelt die Simulation an, wenn niemand da ist -> CPU ~0 auch vor dem Auto-Off. Weckweg (seit 2026-08-23): Factorio hat als einziges Spiel hier weder Steam-A2S noch Serverlisten-Eintrag: ein Platzhalter wie bei Valheim/DayZ ist unmoeglich. Stattdessen 'factorio-greeter', ein UDP-Weckposten auf dem SPIELPORT 34197: er weckt, sobald eine Quelle ernsthaft anklopft (>=3 Datagramme in 10 s; ein Scanner sendet eines und zieht weiter). Der erste Beitrittsversuch scheitert weiterhin (Factorio braucht ~30-60 s), der zweite traegt. Posten und Server teilen sich 34197 und duerfen nie gleichzeitig laufen (Conflicts= + dieses Feld). Multi-Welten (seit 2026-10-11) ist hier der AUFWENDIGSTE Fall: Factorio legt eine fehlende Welt NICHT beim Start an, '--start-server' auf eine nicht vorhandene Datei bricht ab. ensure-world-factorio.sh erzeugt sie mit '--create', und dafuer laedt Factorio sein ganzes Mod-Set. Darum world_script_timeout_s 900 statt der 90 s, die der Arbiter sonst gibt: mit dem Space-Exploration-Satz dauert der Lauf Minuten. Der eigentliche Gewinn ist der Mod-Satz JE WELT, nicht die zweite Welt: Factorio laedt eine Welt nur mit den Mods, mit denen sie gespeichert wurde, deshalb waere ohne '--mod-directory' jede weitere Welt zwangslaeufig eine Space-Exploration-Welt und eine Vanilla-Runde nebenher unmoeglich. Ein Verzeichnis mods-<id> gewinnt gegen das gemeinsame mods/; leer angelegt bedeutet 'ohne die Workshop-Mods'. Das ist NICHT Vanilla: Factorio erweitert die Liste beim Erzeugen selbst um die mitgelieferten DLC-Mods (elevated-rails, quality, space-age), gemessen am 2026-10-11. 'space-age' ist das offizielle DLC und hat mit Space Exploration nur den aehnlichen Namen gemeinsam. Die Mod-ZIPs (545 MB) stehen bewusst NICHT in den Sicherungs-Mustern: /home liegt komplett im restic-Satz dieses Wirts, und die Welt-Tars sind die schnelle Ebene daneben, nicht die vollstaendige. Mitgesichert wird nur, was die Mod-AUSWAHL festhaelt (mod-list.json + mod-settings.dat).",
+      "name": "factorio",
+      "kind": "systemd",
+      "service": "factorio-server",
+      "greeter_service": "factorio-greeter",
+      "multi_world": true,
+      "default_world": "greenleaf-se",
+      "world_script": "/usr/local/bin/ensure-world-factorio.sh",
+      "world_script_timeout_s": 900,
+      "probe": {
+        "type": "rcon",
+        "ip": "127.0.0.1",
+        "port": 27015
+      },
+      "min_free_mb": 2000,
+      "ram_mb": 1500,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/factorio/factorio",
+        "items": [
+          "data/server-settings.json",
+          "mods/mod-list.json",
+          "mods/mod-settings.dat"
+        ],
+        "world_items": [
+          "saves/{w}.zip",
+          "mods-{w}",
+          "data/map-gen-settings-{w}.json"
+        ],
+        "validate": [
+          {
+            "path": "saves/{w}.zip",
+            "min_bytes": 100000,
+            "magic": "PK"
+          }
+        ],
+        "deckung_ignorieren": [
+          "saves/archiv-*",
+          "saves/_autosave*",
+          "saves/{w}-vanilla-archiv.zip"
+        ],
+        "_deckung_note": "Abgelegte Archiv-Staende und Factorios Autosaves. Der aktive Stand ist saves/{w}.zip, die Autosaves sind Kopien daraus.",
+        "geheim": [
+          {
+            "datei": "data/server-settings.json",
+            "format": "quoted",
+            "schluessel": ["game_password", "password", "token", "_comment_secret"],
+            "_note": "game_password ist das Beitritts-Passwort. password und token sind hier leer (kein factorio.com-Konto eingerichtet) und stehen trotzdem in der Liste: traegt sie jemand ein, sind sie vom ersten Tag an gedeckt, statt beim naechsten Mal vergessen zu werden.",
+            "_note_comment_secret": "_comment_secret ist keine Einstellung, sondern eine Betriebsnotiz -- und sie NENNT das Beitritts-Passwort im Klartext. Aufgefallen ist das erst der Gegenprobe beim ersten echten Lauf am 2026-10-17: game_password war geleert, und das Archiv wurde trotzdem zurueckgehalten, weil derselbe Wert zwei Zeilen hoeher in einer Erklaerung stand. Eine Doku-Zeile ist genauso eine Fundstelle wie ein Feld. Im AUSGELIEFERTEN Archiv wird sie geleert; in der Sicherung und in der Live-Datei bleibt sie."
+          }
+        ]
+      },
+      "update": {
+        "kind": "factorio",
+        "user": "factorio",
+        "dir": "/home/factorio/factorio",
+        "url": "https://factorio.com/get-download/stable/headless/linux64",
+        "_note": "Factorio kommt nicht ueber Steam, sondern als tar.xz von factorio.com. Entpackt wird ueber das bestehende Verzeichnis: das Archiv bringt bin/ und data/ mit, waehrend saves/ und mods/ unberuehrt bleiben. Genau deshalb wird VOR dem Entpacken gesichert, nicht danach."
+      },
+      "ansage": {
+        "art": "rcon",
+        "befehl": "{text}",
+        "_note": "Text ohne Schraegstrich geht ueber RCON als Chatzeile an alle."
+      }
+    },
+    {
+      "_note": "PZ beantwortet Steam-A2S auf dem SPIELPORT 16261 selbst (kein getrennter Query-Port wie Valheim) -> echte Spielerzahl -> echtes idle-Auto-Off. Genau daraus wurde lange geschlossen, ein Platzhalter sei hier unmoeglich (er wuerde den echten Server vom Port verdraengen). Das gilt nicht: Conflicts= in den Units und die greeter_service-Reihenfolge des Arbiters halten beide sauber auseinander, wie bei Terraria auf 7777. game-gateway-zomboid haelt den schlafenden Server deshalb in der Steam-Liste sichtbar: es beantwortet A2S aus einem Cache (/var/lib/game-gateway/zomboid.bin, einmal bei laufendem Server gefuellt) und haengt ' [schlaeft - /game im Discord]' an den Namen. Ohne ihn waere ein schlafender Server fuer Spieler nicht von einem kaputten zu unterscheiden. RCON liegt auf 16263 statt des PZ-Standards 27015: den haelt auf diesem Host Factorio, und Factorio bricht beim belegten RCON-Port ab. Gemessen 4,1 GiB (Xmx3g + JVM + 7 Mods) -> nach DayZ das zweitschwerste Spiel hier. Multi-Welten: PZ trennt Welten nativ ueber -servername (Config Server/<id>.ini + <id>_SandboxVars.lua, Save Saves/Multiplayer/<id>/, Spieler-DB db/<id>.db). ensure-world-zomboid.sh kopiert fuer eine neue Welt die greenleaf-Configs 1:1, bewusst kein sed am Mods=-Feld, dessen fuehrende Backslashes je Mod-ID sind B42-Pflicht, und schreibt die aktive Welt nach /etc/zomboid/world.env, das die Unit als PZ_WORLD expandiert.",
+      "name": "zomboid",
+      "kind": "systemd",
+      "service": "zomboid-server",
+      "multi_world": true,
+      "default_world": "greenleaf",
+      "world_script": "/usr/local/bin/ensure-world-zomboid.sh",
+      "probe": {
+        "type": "a2s",
+        "ip": "127.0.0.1",
+        "port": 16261
+      },
+      "min_free_mb": 5000,
+      "ram_mb": 4200,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/zomboid/Zomboid",
+        "items": [],
+        "world_items": [
+          "Saves/Multiplayer/{w}*",
+          "Server/{w}*",
+          "db/{w}.db"
+        ],
+        "validate": [
+          {
+            "path": "db/{w}.db",
+            "min_bytes": 8192,
+            "magic": "SQLite format 3"
+          },
+          {
+            "path": "Server/{w}.ini",
+            "min_bytes": 1000
+          }
+        ],
+        "deckung_ignorieren": [
+          "Server/{w}.ini.bak-*",
+          "Saves/Multiplayer/{w}_*"
+        ],
+        "_deckung_note": "Von Hand abgelegte ini-Staende. Die aktive Config erfasst Server/{w}*.",
+        "geheim": [
+          {
+            "datei": "Server/*.ini*",
+            "format": "ini",
+            "schluessel": ["RCONPassword", "Password", "DiscordToken"],
+            "_note": "Die Schluessel sind am Zeilenanfang verankert, deshalb trifft 'Password' nicht auch 'RCONPassword' -- beide stehen einzeln in der Liste. RCONPort und ServerPlayerID daneben sind keine Zugangsdaten und bleiben. DiscordToken ist derzeit leer und steht vorsorglich hier.",
+            "_note_glob": "Das Muster endet auf .ini* und nicht auf .ini: world_items zieht Server/{w}* ins Tar, und darunter liegen von Hand abgelegte Altstaende (greenleaf.ini.bak-20260810/-20260811). In denen steht dasselbe Passwort. Gefunden hat das nicht ich, sondern die Gegenprobe beim ersten echten Lauf am 2026-10-17 -- sie hielt das Archiv zurueck, statt es auszuliefern."
+          }
+        ]
+      },
+      "greeter_service": "game-gateway-zomboid",
+      "update": {
+        "kind": "steam",
+        "appid": 380870,
+        "anonym": true,
+        "user": "zomboid",
+        "steamcmd": "/home/zomboid/steamcmd/steamcmd.sh",
+        "dir": "/home/zomboid/pz-server",
+        "nach_update": [
+          "sed -i 's/\"-Xmx8g\"/\"-Xmx3g\"/' /home/zomboid/pz-server/ProjectZomboid64.json"
+        ],
+        "_note_nach_update": "SteamCMD schreibt ProjectZomboid64.json bei jedem Update neu und setzt den Heap zurueck auf -Xmx8g. Bliebe das stehen, faende die JVM 8 GiB fuer sich in Ordnung, waehrend der Arbiter mit 5000 MB min_free rechnet: der Bedarf waere ploetzlich groesser als die Zahl, gegen die er Starts abwaegt. Der Nachsatz gehoert deshalb in den Update-Weg, nicht in eine Notiz."
+      },
+      "ansage": {
+        "art": "tmux",
+        "nutzer": "zomboid",
+        "socket": "zomboid",
+        "sitzung": "main",
+        "befehl": "servermsg \"{text}\""
+      }
+    },
+    {
+      "_note": "Avorions Spielverkehr laeuft ueber Steam-Networking/SDR: Port 27000 LAUSCHT NICHT, der Beitritt geht ueber die Steam-/Avorion-Serverliste, nicht ueber eine IP. Offen sind nur Query 27003, Steam-A2S 27020 und Master 27021; RCON liegt auf 27019 statt dem Avorion-Standard 27015, den auf diesem Host Factorio haelt. Die Probe zaehlt Spieler ueber A2S auf 27020. Save-on-Stop laeuft ueber die tmux-Konsole (/save, /stop), weil Avorion bei SIGTERM nicht zuverlaessig speichert. ram_mb ist GEMESSEN (234 MiB RSS / 199 MiB MemoryCurrent, 2026-08-22), nicht geschaetzt: die alte .18-Angabe '~3,3 GiB' war die RAM-Zuteilung des LXC, nicht der Bedarf des Prozesses. Avorion waechst mit den geladenen Sektoren: die Galaxie ist derzeit kaum bespielt (228 KB). Wird sie erkundet, hier nachmessen. Multi-Galaxien (seit 2026-10-11): Avorion erzeugt eine fehlende Galaxie beim Start selbst, aber OHNE server.ini, und die traegt alles, was einen privaten Coop-Server von einem offenen unterscheidet (Passwort, isListed, useSteam, maxPlayers, Szenario, Schwierigkeit). Eine Galaxie ohne kopierte server.ini startet also offen und unlisted. Genau dafuer gibt es ensure-world-avorion.sh, es kopiert server.ini und admin.xml aus der Bestandsgalaxie und setzt dabei Name und Beschreibung um. Der Seed wird aus der Welt-ID abgeleitet und NICHT geerbt: mit dem geerbten Seed waere die zweite Galaxie bis auf den Namen dieselbe Karte. world_items ist das ganze Galaxie-Verzeichnis {W}, items ist leer: Avorion haelt alles je Galaxie zusammen, es gibt keinen geteilten Teil.",
+      "name": "avorion",
+      "kind": "systemd",
+      "service": "avorion-server",
+      "multi_world": true,
+      "default_world": "greenleaf",
+      "world_script": "/usr/local/bin/ensure-world-avorion.sh",
+      "probe": {
+        "type": "a2s",
+        "ip": "127.0.0.1",
+        "port": 27020
+      },
+      "min_free_mb": 1500,
+      "ram_mb": 700,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/home/avorion/.avorion/galaxies",
+        "items": [],
+        "world_items": [
+          "{W}"
+        ],
+        "validate": [
+          {
+            "path": "{W}/server.ini",
+            "min_bytes": 500
+          },
+          {
+            "path": "{W}/index",
+            "min_bytes": 10
+          }
+        ],
+        "geheim": [
+          {
+            "datei": "*/server.ini",
+            "format": "ini",
+            "schluessel": ["rconPassword", "password"],
+            "_note": "Die server.ini liegt IN der Galaxie und ist deshalb Teil des Welt-Tars (world_items ist nur {W}). rconIp daneben ist 127.0.0.1 und kein Zugangsdatum."
+          }
+        ]
+      },
+      "greeter_service": "game-gateway-avorion",
+      "update": {
+        "kind": "steam",
+        "appid": 565060,
+        "anonym": true,
+        "user": "avorion",
+        "steamcmd": "/home/avorion/steamcmd/steamcmd.sh",
+        "dir": "/home/avorion/avorion-server"
+      },
+      "ansage": {
+        "art": "tmux",
+        "nutzer": "avorion",
+        "socket": "avorion",
+        "sitzung": "main",
+        "befehl": "/say {text}"
+      }
+    },
+    {
+      "_note": "Minecraft ist seit 2026-08-22 ein normaler Registry-Eintrag statt einer Sonderrolle (kind 'docker': der Stack liegt neben dem Arbiter auf demselben Wirt, nicht in einem LXC). Der Warteraum davor, Velocity 4 (:25565) + NanoLimbo, laeuft DAUERHAFT mit restart=unless-stopped und wird bewusst NICHT vom Arbiter verwaltet: er ist Minecrafts Gegenstueck zum Terraria-Greeter und haelt einen Beitretenden gehalten, waehrend das Backend hochfaehrt. Deshalb kein greeter_service. Probe 'rcon-cli' liest die echte Spielerzahl im Container (itzg bringt rcon-cli mit, das Passwort steht dort in der Umgebung), ohne offenen Port und ohne Passwort in dieser Datei. save.items nennt nur 'world': Paper 26.x legt Nether und End unter world/dimensions/ ab, die frueheren Eintraege world_nether/world_the_end existieren gar nicht mehr.",
+      "name": "minecraft",
+      "kind": "docker",
+      "container": "mc-poc",
+      "_note_greeter": "greeter_container ist REIN BEOBACHTEND: der Arbiter startet und stoppt mc-velocity nicht (das macht Docker per restart=unless-stopped), er sieht nur nach. Ohne dieses Feld waere Minecraft das einzige Spiel, bei dem ein toter Warteraum unsichtbar bleibt -- und ohne Velocity kommt niemand herein, egal wie gesund das Backend ist. Verwaltet wird ueber greeter_service; das steht hier bewusst NICHT.",
+      "greeter_container": "mc-velocity",
+      "compose_dir": "/opt/mc",
+      "probe": {
+        "type": "rcon-cli"
+      },
+      "min_free_mb": 4600,
+      "ram_mb": 4400,
+      "idle_timeout_s": 1200,
+      "save": {
+        "parent": "/opt/mc/data",
+        "_note_items": "Bis zum 2026-10-17 stand hier nur 'world', und damit enthielt der einzige geprueft-konsistente Minecraft-Stand die gebauten Bloecke -- und sonst nichts vom Server. Aussen vor blieben LuckPerms (Raenge, Premium), PlayerPoints (die Waehrung), JobSystem, IridiumSkyblock (welche Insel wem gehoert), zHomes, GriefPrevention (die Grundstuecke), SchachSpiel (die Wertung), dazu ops.json, whitelist.json, commands.yml (die Aliase) und permissions.yml. Ein Zurueckspielen haette die Bloecke hergestellt und jeden Rang, jedes Guthaben und jede Insel auf dem aktuellen, moeglicherweise beschaedigten Stand gelassen: ein in sich widerspruechlicher Server. Minecraft war damit das EINZIGE Spiel ohne Zustandsdaten im Stand -- DayZ sichert profiles, Zomboid db/{w}.db, Terraria-Calamity sogar SSC. Gemessen hat das gekostet: die Daten sind 6,3 MB, das Archiv waechst von 50 auf rund 53 MB.",
+        "items": [
+          "world",
+          "plugins",
+          "config",
+          "mvnp",
+          "ops.json",
+          "whitelist.json",
+          "banned-ips.json",
+          "banned-players.json",
+          "usercache.json",
+          "server.properties",
+          "bukkit.yml",
+          "spigot.yml",
+          "commands.yml",
+          "permissions.yml",
+          "wepif.yml",
+          ".modrinth-manifest.json",
+          ".papermc-manifest.json"
+        ],
+        "_note_exclude": "Was NICHT mitkommt, und warum: 'plugins/*.jar' (53 MB) steht in .modrinth-manifest.json und ist daraus wiederherstellbar, die beiden Eigenplugins (GreenleafKern, SchachSpiel) werden aus plugins-src/ im Repo gebaut. libs/ und translations/ laedt das Plugin beim Start selbst nach (LuckPerms 25 MB, zHomes 20 MB), tmp/ ist Arbeitsablage (RoseGarden 8,2 MB), Languages/ liegt im Jar. Zusammen 108 MB, die jede Nacht mitgingen, ohne eine Frage zu beantworten. BEWUSST nicht in items: .rcon-cli.env und .rcon-cli.yaml tragen das RCON-Passwort, libraries/ und versions/ (126 MB) laedt Paper nach, cache/ und logs/ sind fluechtig.",
+        "exclude": [
+          "plugins/*.jar",
+          "plugins/*/libs",
+          "plugins/*/tmp",
+          "plugins/*/translations",
+          "plugins/*/Languages",
+          "plugins/*/languages"
+        ],
+        "_note_geheim": "Gemessen, nicht geraten: eine Probesicherung in manuell/ ziehen, darueber 'arbiter.py --pruefen-auslieferung /var/backups/game-saves/manuell/minecraft' laufen lassen, DANN diese Regeln schreiben. Der erste Lauf am 2026-10-17 meldete 18 Stellen, vier davon echt -- und die schwerste haette ich nicht erraten: 'rcon.password' in server.properties, also die volle Serverkonsole, dazu 'secret' in paper-global.yml (das Velocity-Forwarding-Geheimnis, mit dem sich jemand als beliebiger Spieler ausgeben kann) und 'management-server-secret'. Die uebrigen vierzehn waren Fehlalarme des Pruefers und sind dort behoben.",
+        "geheim": [
+          {
+            "datei": "server.properties",
+            "format": "ini",
+            "schluessel": ["rcon.password", "management-server-secret"],
+            "_note": "Echtes key=value, deshalb Format ini. rcon.password ist die Serverkonsole; wer es hat, ist Operator."
+          },
+          {
+            "datei": "config/paper-global.yml",
+            "format": "yaml",
+            "schluessel": ["secret"],
+            "_note": "Das Velocity-Modern-Forwarding-Geheimnis. Damit kann sich ein Beitretender als beliebiger Spieler ausgeben, der Warteraum prueft nichts weiter. 'authentication-servers-down' daneben ist ein MELDUNGSTEXT und kein Zugangsdatum -- der Pruefer erkennt das inzwischen am Leerzeichen im Wert."
+          },
+          {
+            "datei": "plugins/*/config.yml",
+            "format": "yaml",
+            "schluessel": ["password", "token", "user-password", "BotToken", "Experiment_JdbcPassword", "ProxyPassword"],
+            "_note": "Breit ueber alle Plugins statt je Plugin eine Regel: diese Schluessel sind bei zHomes, LuckPerms, PlayerPoints, JobSystem und DiscordSRV dieselben, und ein neu installiertes Plugin ist damit vom ersten Tag an gedeckt. Die meisten stehen hier leer oder auf einem Platzhalter -- DiscordSRVs BotToken traegt derzeit 'BOTTOKEN'. Genau deshalb steht die Regel schon jetzt: das echte Token ist beim Owner bestellt, und am Tag, an dem er es eintraegt, soll es nicht in einem ladbaren Archiv landen. ⚠️ Ein Schluessel, den eine einzelne Datei nicht hat, wird als 'ohne Treffer' gemeldet -- bei einer breiten Regel ueber viele Dateien ist das erwartbar und kein Defekt.",
+            "_note_format": "YAML trennt mit ':' und nicht mit '='. Die erste Fassung dieser Regel stand auf 'ini' und haette nichts getroffen; aufgefallen ist das beim Schreiben, nachdem das yaml-Format gebaut war."
+          },
+          {
+            "datei": "plugins/*/data/data.yml",
+            "format": "yaml",
+            "schluessel": ["password"],
+            "_note": "GSit legt seine Einstellungen unter data/ ab statt in config.yml."
+          }
+        ],
+        "_note_pre_cmd": "Schreibt die Welt auf die Platte, BEVOR getart wird. Ohne das tart _snap_tar bei einem host-nativen Spiel ueber die lebenden Dateien, und Paper schreibt Chunks asynchron -- ein Nachtlauf, der einen wachen Server trifft, kann halb geschriebene Region-Dateien erwischen. Zaehlt besonders, seit Minecraft on-demand laeuft: ob der Server um 04:15 wach ist, haengt daran, ob abends jemand gespielt hat. KEINE einfachen Anfuehrungszeichen im Befehl: _snap_pre_cmd wrappt ihn in sh -c '...'. Die test-Zeile davor ist kein Zierrat, sondern haelt das Protokoll sauber: ohne sie scheitert docker exec in jeder Nacht, in der der Server schlaeft, und erzeugt eine Warnzeile, die nach einem Fehler aussieht und keiner ist. Beide Faelle am 2026-10-17 gemessen, rc=0.",
+        "pre_cmd": "test \"$(docker inspect -f {{.State.Running}} mc-poc 2>/dev/null)\" != true || docker exec mc-poc rcon-cli save-all flush"
+      },
+      "update": {
+        "kind": "manuell",
+        "hinweis": "Paper kommt nicht ueber Steam. Der Stand steht seit dem 2026-10-16 als VERSION und PAPER_BUILD in /opt/mc/docker-compose.yml. Davor stand er NIRGENDS: VERSION war nicht gesetzt, der Image-Vorgabewert ist LATEST, und der Server zog damit bei jedem Start die neueste Minecraft-Version. Gemessen am 2026-10-16 stand die Welt auf 26.2 und draussen war 26.3, der naechste beitretende Spieler haette also eine unumkehrbare Welt-Migration ausgeloest. Der Weg ist jetzt: ssh gamehost 'paper-aktualisieren' zum Nachsehen, mit --live zum Heben (sichert die Welt, startet probeweise bis wirklich joinbar, rollt bei Fehlschlag selbst zurueck). Ein Sprung der HAUPTVERSION bleibt eine eigene Entscheidung: er migriert die Welt unumkehrbar und muss zur Velocity-Linie passen (--version <v> --bau <n>). Velocity dazu passend in docker-compose.velocity.yml."
+      },
+      "ansage": {
+        "art": "docker-rcon",
+        "container": "mc-poc",
+        "befehl": "say {text}"
+      }
+    }
+  ]
+}
