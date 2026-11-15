@@ -61,6 +61,13 @@
     {
       "_note": "Vanilla-/tModLoader-Terraria hat KEIN Query-Protokoll -> tcp-conn zaehlt die ESTABLISHED-Verbindungen auf 7777 (eine je Spieler) = echte Spielerzahl. greeter_service teilt sich den Port mit dem echten Server (nie gleichzeitig): schlaeft er, zeigt der Greeter ein Terraria-Kick-Paket 'wird gestartet' und weckt ihn. Der Arbiter stoppt ihn VOR game_start und startet ihn NACH game_stop. mods-backup/ haelt die aktiv geladenen .tmod-Binaries: ohne sie waere die Welt in Jahren nicht mehr ladbar.",
       "name": "terraria",
+      "verlauf": {
+        "_note": "Spielstand-Verlauf (spielstand-verlauf.py, seit 2026-11-11): alle 15 min bei Spielern ein Stand nach dem Autosave, nach Sitzungsende ein kalter, im lokalen restic-Repo /var/backups/spielstand-verlauf. Welt-Muster aus save.world_items, ohne geheim-Dateien und ohne *.bak*. Charaktere liegen auf dieser Instanz beim Spieler (kein SSC), ein Rollback der Welt kann deshalb nicht zu ihnen passen.",
+        "beiwerk": [
+          "Mods/enabled.json",
+          "mods-backup/MANIFEST.txt"
+        ]
+      },
       "kind": "systemd",
       "service": "terraria-server",
       "multi_world": true,
@@ -139,6 +146,13 @@
     {
       "_note": "Zweite Terraria-Instanz (seit 2026-10-11), laeuft PARALLEL zu Greenleaf, nicht im Wechsel. Darum ein eigener Eintrag: multi_world tauscht die aktive Welt EINER Instanz, es startet keine zweite. Gleiche tModLoader-Installation, gleiches Mod-Set (Mods/enabled.json) und gleiches Join-Passwort; eigene Config, Welt und Konsolen-Pipe unter /home/terraria/wildwuchs, Port 7778. Large/Classic. start-wildwuchs.sh ruft ScriptCaller.sh direkt, weil das manage-Skript fest serverconfig.txt laedt, und die gehoert Greenleaf. tModLoader weicht beim zweiten Prozess selbst auf server2.log aus (gemessen). Mods-Sicherung (mods-backup) liegt beim Eintrag terraria. Seit 2026-10-11 kann auch DIESE Instanz mehrere Welten, mit eigenem Skript ensure-world-wildwuchs.sh. Das ist bewusst kein Schalter an ensure-world.sh: jenes schreibt /home/terraria/serverconfig.txt, und die gehoert der ersten Instanz. Ein gemeinsames Skript mit Pfad-Argument waere eine Stelle, an der ein vergessenes Argument die laufende Greenleaf-Welt auf eine Wildwuchs-Welt umstellt. Zwei Skripte koennen das nicht. Die Welt-Dateien liegen unter wildwuchs/ und nicht in Worlds/: dort liegen die der ersten Instanz, und gleiche Welt-IDs auf beiden Instanzen wuerden sich sonst gegenseitig ueberschreiben. Damit traegt das Haus zwei Arten von Mehrwelt gleichzeitig: parallel (zwei Instanzen, zwei Ports) und im Wechsel (eine Instanz, mehrere Welten).",
       "name": "terraria-wildwuchs",
+      "verlauf": {
+        "_note": "wie terraria: gleicher Mod-Satz (geteilte Mods/enabled.json), Charaktere beim Spieler.",
+        "beiwerk": [
+          "Mods/enabled.json",
+          "mods-backup/MANIFEST.txt"
+        ]
+      },
       "kind": "systemd",
       "service": "terraria-wildwuchs",
       "greeter_service": "terraria-wildwuchs-greeter",
@@ -199,6 +213,14 @@
     {
       "_note": "Dritte Terraria-Instanz (seit 2026-10-13), und die erste mit einem EIGENEN Mod-Satz. Das ist der Unterschied zu terraria-wildwuchs: bei tModLoader haengt das Mod-Set am -tmlsavedirectory, nicht an der Welt. Die beiden Thorium-Instanzen (7777, 7778) teilen deshalb /home/terraria, und genau darum nimmt ein Spieler seinen Charakter zwischen ihnen mit. Diese Instanz hat /home/terraria/calamity, also eigene Mods, eigene Welten und, durch SSC, eigene Charaktere. Der Workshop-Cache bleibt geteilt (ein Download fuer alle). SSC (Server Side Characters) ist hier Pflicht und kein Komfort: ohne ihn bringt jeder Spieler seinen lokalen Charakter mit, tModLoader uebernimmt beim Beitritt die Mod-Liste des Servers, und ein Thorium-Charakter verliert dabei alle Thorium-Items, alle Vanilla-Items in Mod-Slots (Fargo-Taschen, Magic-Storage-Faecher) und seine Mod-Konfiguration. Dauerhaft und ohne Rueckfrage. Das passiert auf dem CLIENT, BEVOR der Server den Spieler sieht: ein serverseitiger Waechter koennte es melden, aber nicht verhindern. Deshalb SSC statt Waechter, und deshalb prueft start-calamity.sh vor jedem Start, dass SSC im Mod-Satz steht. Expert (difficulty=1), nicht Classic: Calamity ist fuer Expert und Master balanciert, im Classic fehlen Mechaniken, auf die der Mod baut.",
       "name": "terraria-calamity",
+      "verlauf": {
+        "_note": "SSC: die Charaktere liegen hier auf dem Server (SSC/<steamid>/), deshalb charaktere. Welt und Charaktere werden zu verschiedenen Zeiten gespeichert (Welt-Autosave 10 min, SSC laut Mod 1 min); die Luecke misst jeder Live-Stand als Tag luecke=<s>. Kalte Staende nach Sitzungsende haben keine.",
+        "charaktere": "SSC",
+        "beiwerk": [
+          "Mods/enabled.json",
+          "Mods/MANIFEST.txt"
+        ]
+      },
       "kind": "systemd",
       "service": "terraria-calamity",
       "greeter_service": "terraria-calamity-greeter",

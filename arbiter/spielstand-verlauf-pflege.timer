@@ -1,0 +1,12 @@
+[Unit]
+Description=Spielstand-Verlauf taeglich pflegen
+
+[Timer]
+# 03:20: vor dem Welt-Nachtlauf (04:15) und dem Off-Site-restic (04:45), damit sich die
+# drei nicht die Platte teilen.
+OnCalendar=*-*-* 03:20:00
+Persistent=true
+AccuracySec=5m
+
+[Install]
+WantedBy=timers.target

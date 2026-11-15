@@ -1,0 +1,11 @@
+[Unit]
+Description=Spielstand-Verlauf alle 15 Minuten
+
+[Timer]
+OnCalendar=*:0/15
+# Kein Persistent: ein verpasster Viertelstunden-Lauf wird nicht nachgeholt, der naechste
+# kommt ohnehin gleich.
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

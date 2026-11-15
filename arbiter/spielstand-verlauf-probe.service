@@ -1,0 +1,13 @@
+[Unit]
+# Woechentliche Rueckspielprobe: der juengste Stand JEDER Welt wird nach /var/tmp geholt und
+# geprueft (Weltformat wie im Nachtlauf, Charaktere, sha256 gegen das Manifest im Stand).
+# Startet keinen Server; das tut terraria-server/scripts/restore-verify.sh von Hand.
+Description=Spielstand-Verlauf: Rueckspielprobe
+Documentation=http://192.0.2.10:8103/games/game-arbiter
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/game-arbiter/spielstand-verlauf.py --probe --live
+TimeoutStartSec=1h
+Nice=15
+IOSchedulingClass=idle

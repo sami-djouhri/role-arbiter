@@ -118,6 +118,25 @@ if [ "$ZIEL" = "gamehost" ]; then
             systemctl is-enabled \$t.timer >/dev/null 2>&1 && echo \"  \$t.timer war scharf, bleibt es\" || echo \"  \$t.timer NICHT scharf (--timer, wenn gewollt)\"; done"
   fi
 
+  echo "== 1f. Spielstand-Verlauf (15-min-Staende, lokales restic-Repo, seit 2026-11-11) =="
+  # Das Repo (/var/backups/spielstand-verlauf) und sein Passwort (/etc/spielstand-verlauf)
+  # legt der erste Lauf mit --live selbst an. Die Registry-Bloecke 'verlauf' schalten ein
+  # Spiel ein; ohne sie tut das Werkzeug nichts.
+  $SSH "cat > /opt/game-arbiter/spielstand-verlauf.py" < "$HERE/arbiter/spielstand-verlauf.py"
+  $SSH "chmod 755 /opt/game-arbiter/spielstand-verlauf.py && ln -sf /opt/game-arbiter/spielstand-verlauf.py /usr/local/sbin/spielstand-verlauf && python3 -m py_compile /opt/game-arbiter/spielstand-verlauf.py && echo '  spielstand-verlauf ok'"
+  for u in spielstand-verlauf.service spielstand-verlauf.timer \
+           spielstand-verlauf-pflege.service spielstand-verlauf-pflege.timer \
+           spielstand-verlauf-probe.service spielstand-verlauf-probe.timer; do
+    $SSH "cat > /etc/systemd/system/$u" < "$HERE/arbiter/$u"
+  done
+  $SSH "systemctl daemon-reload"
+  if [ "$TIMER_SCHARF" = "1" ]; then
+    $SSH "systemctl enable --now spielstand-verlauf.timer spielstand-verlauf-pflege.timer spielstand-verlauf-probe.timer >/dev/null 2>&1 && echo '  Verlauf-Timer enabled + gestartet'"
+  else
+    $SSH "for t in spielstand-verlauf spielstand-verlauf-pflege spielstand-verlauf-probe; do \
+            systemctl is-enabled \$t.timer >/dev/null 2>&1 && echo \"  \$t.timer war scharf, bleibt es\" || echo \"  \$t.timer NICHT scharf (--timer, wenn gewollt)\"; done"
+  fi
+
   echo
   echo "== fertig ($ZIEL). Bevor der Timer scharf geht: =="
   echo "   ssh gamehost 'python3 /opt/game-arbiter/arbiter.py --adopt --live'   # Laufendes uebernehmen"

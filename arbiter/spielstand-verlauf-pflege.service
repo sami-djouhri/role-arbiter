@@ -1,0 +1,12 @@
+[Unit]
+# Taeglich: forget ueber alle Welten (auch die, die seit Tagen keinen Stand bekamen), prune,
+# restic check; sonntags liest check alle Daten. Wartet auf einen laufenden Lauf (flock).
+Description=Spielstand-Verlauf: Rotation, prune und check
+Documentation=http://192.0.2.10:8103/games/game-arbiter
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/game-arbiter/spielstand-verlauf.py --pflege --live
+TimeoutStartSec=2h
+Nice=15
+IOSchedulingClass=idle
