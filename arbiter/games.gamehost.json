@@ -388,6 +388,7 @@
         "user": "factorio",
         "dir": "/home/factorio/factorio",
         "url": "https://factorio.com/get-download/stable/headless/linux64",
+        "portal_mods": {"skript": "/home/factorio/factorio/scripts/fetch-mods.py", "liste": "/home/factorio/factorio/scripts/mod-list.se.json", "_note": "Mods wechseln im selben Lauf auf die neue Serie (2.0 -> 2.1): vorab nach mods.neu geladen, erst nach Erfolg getauscht, alter Satz in mods.vor-<version>. Scheitert der Abruf (Token in mods/mod-fetch.env), bleibt der Server unveraendert."},
         "_note": "Factorio kommt nicht ueber Steam, sondern als tar.xz von factorio.com. Entpackt wird ueber das bestehende Verzeichnis: das Archiv bringt bin/ und data/ mit, waehrend saves/ und mods/ unberuehrt bleiben. Genau deshalb wird VOR dem Entpacken gesichert, nicht danach."
       },
       "ansage": {

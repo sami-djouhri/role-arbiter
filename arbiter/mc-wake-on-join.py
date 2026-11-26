@@ -33,7 +33,7 @@ Env: MC_CTID(203) GATE(mc-velocity) MC_BACKEND(mc-poc)
      WAKE_URL(http://127.0.0.1:8129/mc/start) TOKEN_FILE(/opt/game-arbiter/wake.token)
      COOLDOWN_S(120) DRY(0)
 """
-import os, sys, time, subprocess, urllib.request
+import os, time, subprocess, urllib.request
 
 CTID       = os.environ.get("MC_CTID", "203")
 GATE       = os.environ.get("GATE", "mc-velocity")   # Proxy, dessen Logs wir folgen (seit Weg B: Velocity 4)

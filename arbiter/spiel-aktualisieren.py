@@ -11,8 +11,13 @@ sichtbar, waehrend dahinter ein Stand liegt, in den niemand mehr hineinkommt.
 Gemeldet wurde das laengst (game-version-watcher auf host, taeglich). Gefehlt hat der
 Weg vom Melden zum Einspielen: am 2026-09-19 lagen Valheim und Zomboid seit vier Wochen
 zurueck, obwohl der Waechter jeden Morgen Bescheid gab. Genau diese Luecke schliesst
-dieses Werkzeug, und zwar bewusst als Knopfdruck, nicht als Automatik (Entscheid
-2026-09-19): wann ein Spielstand sich aendert, entscheidet ein Mensch.
+dieses Werkzeug. Bis 2026-11-23 nur als Knopfdruck; seitdem (Entscheid) auch
+nachts als Automatik (--auto), mit zwei Bedingungen:
+  * nur Patches. Ein Sprung, der eine Welt unumkehrbar migriert (Factorio-Serie wie
+    2.1 -> 2.2, Minecraft-Hauptversion), wird gemeldet und bleibt eine Entscheidung.
+  * jeder eingespielte Stand laesst sich zurueckdrehen (--zurueck). Dafuer bleiben die
+    letzten STAENDE_BEHALTEN Programmstaende je Spiel liegen, denn Steam laedt anonym
+    keine alten Builds nach, und Factorio wird an Ort und Stelle ueberschrieben.
 
 Was es tut
 ==========
@@ -39,11 +44,27 @@ gegen den Rest deckt die Alarmregel SpielWartungVergessen ab.
 Aufruf
 ======
     spiel-aktualisieren --nur-pruefen            # Stand aller Spiele, aendert nichts
+    spiel-aktualisieren --nur-pruefen --json     # dasselbe ohne Probe, fuer die wake-bridge
     spiel-aktualisieren valheim                  # Trockenlauf: zeigt den Plan
     spiel-aktualisieren valheim --live           # Server einspielen
     spiel-aktualisieren terraria --mods --live   # Workshop-Mods nachladen
     spiel-aktualisieren --alle --live            # alle mit automatischem Weg
     spiel-aktualisieren valheim --live --ohne-probestart
+
+    spiel-aktualisieren --auto --live [--json]   # Nachtlauf: nur was laut versionen.json
+                                                 # hinterherliegt, nur Patches, nur leer
+    spiel-aktualisieren valheim --staende        # aufgehobene Programmstaende
+    spiel-aktualisieren valheim --zurueck [<stand>] [--mit-welt] --live
+                                                 # Programm (und Mods) zurueck; ohne
+                                                 # <stand> der zuletzt abgeloeste
+    spiel-aktualisieren valheim --freigeben      # Halt nach --zurueck aufheben
+
+--zurueck laesst die Welt, wie sie ist. Mit --mit-welt kommt zusaetzlich der
+Schnappschuss, der direkt vor dem Abloesen dieses Stands entstand (Fortschritt seitdem
+ist dann weg; der aktuelle Stand landet vorher selbst in vor-einspielen). Noetig ist
+das, wenn die neue Version die Welt schon umgeschrieben hat und die alte sie nicht mehr
+laedt (Factorio, Minecraft). Nach --zurueck haelt das Spiel diesen Stand: der Nachtlauf
+laesst es aus, bis --freigeben oder ein Einspielen von Hand.
 
 --mods ist die zweite Arbeit im selben Ablauf: nicht der Server altert, sondern seine
 Workshop-Mods. Das betrifft Terraria, weil tModLoader die Mods NICHT beim Serverstart
@@ -54,7 +75,7 @@ bei jedem Start selbst.
 Exit: 0 fertig (aktualisiert oder schon aktuell) · 1 Fehler · 3 kein automatischer Weg
       · 4 es wird gerade gespielt
 """
-import fcntl, json, os, re, shlex, subprocess, sys, tempfile, time
+import calendar, fcntl, glob, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 
 BASE = os.environ.get("ARBITER_BASE", "/opt/game-arbiter")
 ARBITER = os.environ.get("ARBITER_PY", BASE + "/arbiter.py")
@@ -63,6 +84,29 @@ GAMES_JSON = BASE + "/games.json"
 # Zomboid lange genug, dass eine knappe Frist den Erfolg verschweigen wuerde.
 PROBE_TIMEOUT_S = int(os.environ.get("PROBE_TIMEOUT_S", "300"))
 PROBE_INTERVALL_S = 10
+
+# Aufgehobene Programmstaende: <STAENDE_DIR>/<spiel>/<stand>/{programm/, meta.json}.
+# Gemessen 2026-11-23: zusammen ~10 GB je Satz bei 219 GB frei.
+STAENDE_DIR = os.environ.get("STAENDE_DIR", "/var/lib/spiel-staende")
+STAENDE_BEHALTEN = 3
+HALTEN = "HALTEN"
+# Was vom Programm gesichert wird. Steam: das ganze Installationsverzeichnis (die Welten
+# liegen bei allen Steam-Spielen hier ausserhalb, siehe save.parent in games.json).
+# Factorio: nur bin/, data/ und mods/; saves/, config/ und die Welt-Mod-Saetze mods-<id>
+# liegen im selben Ordner und gehoeren nicht zum Programm.
+FACTORIO_TEILE = ("bin", "data", "mods")
+# Beim Zurueckspielen nie ueberschreiben oder loeschen: Konfiguration in data/ (nur die
+# mitgelieferten *.example.json gehoeren zum Programm) und der Portal-Token in mods/.
+RSYNC_SCHUTZ = {"data": ["--filter=+ /*.example.json", "--filter=- /*.json"],
+                "mods": ["--filter=- /mod-fetch.env"]}
+
+VERSIONEN_FILE = os.environ.get("VERSIONEN_FILE", BASE + "/versionen.json")
+# Der Waechter auf host schreibt die Datei um 04:40. Aelter als das heisst: er lief
+# heute nicht, und ein Nachtlauf auf dem Stand von gestern spielt nichts Falsches ein,
+# verpasst aber, was seitdem kam. Deshalb Abbruch mit Meldung statt stiller Annahme.
+VERSIONEN_MAX_ALTER_S = 6 * 3600
+AUTO_ERGEBNIS = BASE + "/auto-update.json"
+PAPER = os.environ.get("PAPER_AKTUALISIEREN", "/usr/local/bin/paper-aktualisieren")
 
 
 def sagen(*teile):
@@ -134,12 +178,21 @@ def stand_lesen(g):
         except Exception:
             return None
     if u.get("kind") == "factorio":
-        try:
-            with open(os.path.join(u.get("dir", ""), "data", "base", "info.json")) as f:
-                return (json.load(f) or {}).get("version")
-        except Exception:
-            return None
+        return _factorio_version(u.get("dir", ""))
     return None
+
+
+def wege_json():
+    """Je Spiel: welcher Weg, ob automatisch, installierter Stand, Hinweis. Nur Dateien
+    lesen, keine Arbiter-Probe: die wake-bridge fragt das bei jedem Aufruf der
+    Admin-Seite ab, und ob gespielt wird, weiss sie ohnehin aus status.json."""
+    aus = []
+    for g in registry():
+        u = g.get("update") or {}
+        aus.append({"name": g["name"], "weg": u.get("kind") or "fehlt",
+                    "automatisch": hat_automatischen_weg(g),
+                    "installiert": stand_lesen(g), "hinweis": u.get("hinweis") or ""})
+    return aus
 
 
 def zustand(name):
@@ -180,29 +233,125 @@ def update_steam(u, trocken):
     return False, letzte
 
 
+def _serie(version):
+    """'2.1.24' -> '2.1'. Das Mod-Portal gibt Mods je Serie frei, nicht je Patch."""
+    teile = (version or "").split(".")
+    return ".".join(teile[:2]) if len(teile) >= 2 else None
+
+
+def _factorio_version(verzeichnis):
+    try:
+        with open(os.path.join(verzeichnis, "data", "base", "info.json")) as f:
+            return (json.load(f) or {}).get("version")
+    except Exception:
+        return None
+
+
+# Mit Punkt im Namen, nicht mit Bindestrich: 'mods-<id>' ist das Mod-Verzeichnis einer
+# Welt (ensure-world-factorio.sh), und Welt-IDs koennen keinen Punkt enthalten. Ein
+# 'mods-neu' waere der Mod-Satz einer Welt namens 'neu'.
+MODS_NEU = "mods.neu"
+MODS_VOR = "mods.vor-"
+
+
+def _portal_mods_laden(u, pm, serie):
+    """Die Mods fuer die neue Serie in ein frisches Verzeichnis neben mods/ laden.
+
+    Der Headless-Server laedt Mods nicht selbst, und eine Mod fuer 2.0 laedt 2.1 nicht.
+    Programm und Mods muessen also zusammen wechseln, sonst startet die Welt nicht mehr
+    (sie verlangt jede ihrer Mods). Deshalb wird hier nur vorbereitet: scheitert der
+    Abruf, ist am laufenden Stand noch nichts veraendert."""
+    basis = u["dir"].rstrip("/")
+    neu = os.path.join(basis, MODS_NEU)
+    shutil.rmtree(neu, ignore_errors=True)
+    os.makedirs(neu)
+    for datei in ("mod-fetch.env", "mod-settings.dat"):
+        quelle = os.path.join(basis, "mods", datei)
+        if os.path.exists(quelle):
+            shutil.copy2(quelle, os.path.join(neu, datei))
+    lauf(["chown", "-R", "%s:%s" % (u["user"], u["user"]), neu])
+    rc, out = lauf(["runuser", "-u", u["user"], "--", "python3", pm["skript"],
+                    "--mods-dir", neu, "--list", pm["liste"], "--game-version", serie],
+                   timeout=3600)
+    if rc != 0 or not os.path.isfile(os.path.join(neu, "mod-list.json")):
+        shutil.rmtree(neu, ignore_errors=True)
+        grund = out.strip()[-400:]
+        if "403" in out:
+            grund = ("factorio.com lehnt die Zugangsdaten in mods/mod-fetch.env ab (Token "
+                     "abgelaufen oder Konto nicht mehr mit dem Spiel verknuepft). Neuer Token "
+                     "unter factorio.com/profile. " + grund[-160:])
+        return False, grund
+    return True, neu
+
+
+def _mods_tauschen(basis, alt_version):
+    """mods/ wird zu mods.vor-<alt>, mods.neu zu mods/. Nur der letzte Rueckweg bleibt."""
+    for d in glob.glob(os.path.join(basis, MODS_VOR + "*")):
+        shutil.rmtree(d, ignore_errors=True)
+    rueckweg = os.path.join(basis, MODS_VOR + (alt_version or "unbekannt"))
+    os.rename(os.path.join(basis, "mods"), rueckweg)
+    os.rename(os.path.join(basis, MODS_NEU), os.path.join(basis, "mods"))
+    # Der Rueckweg braucht die Zugangsdaten nicht, eine zweite Kopie waere nur Ballast.
+    try:
+        os.unlink(os.path.join(rueckweg, "mod-fetch.env"))
+    except OSError:
+        pass
+    return rueckweg
+
+
 def update_factorio(u, trocken):
     """Factorio kommt als tar.xz von factorio.com. Entpackt wird ueber das bestehende
-    Verzeichnis: das Archiv bringt bin/ und data/ mit, saves/ und mods/ bleiben liegen."""
-    ziel_eltern = os.path.dirname(u["dir"].rstrip("/"))
+    Verzeichnis: das Archiv bringt bin/ und data/ mit, saves/ und mods/ bleiben liegen.
+
+    Mit `portal_mods` in der Registry wechseln die Mods im selben Lauf auf die neue Serie.
+    Reihenfolge: erst das Archiv laden und seine Version lesen, dann die Mods vorab laden,
+    und erst wenn beides da ist, das Programm entpacken und die Mod-Verzeichnisse tauschen.
+    Scheitert einer der ersten Schritte, bleibt der Server unveraendert auf seinem Stand.
+    Welt-eigene Mod-Saetze (mods-<id>) zieht das nicht nach."""
+    basis = u["dir"].rstrip("/")
+    ziel_eltern = os.path.dirname(basis)
+    pm = u.get("portal_mods") or {}
     if trocken:
-        sagen("   wuerde laden:", u["url"], "-> entpacken nach", ziel_eltern)
+        sagen("   wuerde laden:", u["url"], "-> Version pruefen, dann entpacken nach", ziel_eltern)
+        if pm:
+            sagen("   wuerde vorher die Mods fuer die neue Serie nach %s laden (%s) und erst "
+                  "nach Erfolg tauschen" % (MODS_NEU, pm.get("liste")))
         return True, "Trockenlauf"
-    with tempfile.NamedTemporaryFile(suffix=".tar.xz", delete=False) as fh:
-        archiv = fh.name
+    arbeit = tempfile.mkdtemp(prefix=".update-", dir=ziel_eltern)
+    archiv = os.path.join(arbeit, "headless.tar.xz")
     try:
         rc, out = lauf(["curl", "-sSL", "--fail", "-o", archiv, u["url"]], timeout=1800)
         if rc != 0:
             return False, "Download fehlgeschlagen: " + out[-300:]
+        rc, out = lauf(["tar", "-xJf", archiv, "-C", arbeit], timeout=900)
+        if rc != 0:
+            return False, "Archiv nicht lesbar: " + out[-300:]
+        neu_version = _factorio_version(os.path.join(arbeit, os.path.basename(basis)))
+        alt_version = _factorio_version(basis)
+        if not neu_version:
+            return False, "Archiv ohne data/base/info.json, unerwarteter Aufbau"
+        if neu_version == alt_version:
+            return True, "bereits auf %s" % neu_version
+        if pm:
+            sagen("   Mods fuer Factorio %s laden (Serie %s), der Server bleibt solange auf %s"
+                  % (neu_version, _serie(neu_version), alt_version))
+            ok, ergebnis = _portal_mods_laden(u, pm, _serie(neu_version))
+            if not ok:
+                return False, ("Mods fuer %s nicht ladbar, nichts getauscht, Server bleibt auf "
+                               "%s. %s" % (neu_version, alt_version, ergebnis))
         rc, out = lauf(["tar", "-xJf", archiv, "-C", ziel_eltern], timeout=900)
         if rc != 0:
             return False, "Entpacken fehlgeschlagen: " + out[-300:]
+        meldung = "Factorio %s -> %s" % (alt_version, neu_version)
+        if pm:
+            rueckweg = _mods_tauschen(basis, alt_version)
+            meldung += ", Mods getauscht (alter Satz in %s)" % os.path.basename(rueckweg)
         rc, out = lauf(["chown", "-R", "%s:%s" % (u["user"], u["user"]), u["dir"]], timeout=300)
         if rc != 0:
             return False, "chown fehlgeschlagen: " + out[-300:]
-        return True, "entpackt nach " + u["dir"]
+        return True, meldung
     finally:
-        try: os.unlink(archiv)
-        except OSError: pass
+        shutil.rmtree(arbeit, ignore_errors=True)
 
 
 def mod_stand(m):
@@ -266,6 +415,131 @@ def nach_update(u, trocken):
         if rc != 0:
             return False, out[-300:]
     return True, ""
+
+
+# ── Programmstaende (Rueckweg) ─────────────────────────────────
+
+def _teile(u):
+    """[(quelle, ziel_relativ)] des Programms. '' = das ganze Verzeichnis."""
+    if u.get("kind") == "factorio":
+        return list(FACTORIO_TEILE)
+    return [""]
+
+
+def _stand_ordner(name, stand=None):
+    p = os.path.join(STAENDE_DIR, name)
+    return os.path.join(p, stand) if stand else p
+
+
+def staende(name):
+    """Aufgehobene Staende, neuester zuerst: [{stand, gesichert, snapshot}]."""
+    aus = []
+    for meta in glob.glob(os.path.join(_stand_ordner(name), "*", "meta.json")):
+        try:
+            with open(meta) as f:
+                aus.append(json.load(f))
+        except (OSError, ValueError):
+            continue
+    return sorted(aus, key=lambda x: x.get("gesichert") or "", reverse=True)
+
+
+def stand_sichern(g, stand, snapshot=None, schonen=()):
+    """Programm (und bei Factorio seine Mods) VOR dem Einspielen beiseitelegen.
+
+    Liegt der Stand schon da, wird nur der Schnappschuss nachgetragen: dasselbe Programm
+    zweimal zu kopieren kostet bei Zomboid 7 GB und bringt nichts. Kopiert wird in einen
+    .tmp-Ordner und erst danach umbenannt, damit ein abgebrochener Lauf keinen halben
+    Stand hinterlaesst, der wie ein ganzer aussieht. Gibt (ok, meldung)."""
+    u = g.get("update") or {}
+    if not stand:
+        return False, "installierter Stand unbekannt, nichts zum Zurueckdrehen"
+    ziel = _stand_ordner(g["name"], stand)
+    meta_pfad = os.path.join(ziel, "meta.json")
+    jetzt = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if os.path.isfile(meta_pfad):
+        with open(meta_pfad) as f:
+            meta = json.load(f)
+        meta["snapshot"] = snapshot or meta.get("snapshot")
+        meta["gesichert"] = jetzt
+    else:
+        tmp = ziel + ".tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(os.path.join(tmp, "programm"))
+        for teil in _teile(u):
+            quelle = os.path.join(u["dir"], teil)
+            if not os.path.exists(quelle):
+                continue
+            rc, out = lauf(["rsync", "-a", "--exclude=/mod-fetch.env",
+                            quelle.rstrip("/") + "/",
+                            os.path.join(tmp, "programm", teil).rstrip("/") + "/"],
+                           timeout=3600)
+            if rc != 0:
+                shutil.rmtree(tmp, ignore_errors=True)
+                return False, "Kopie von %s fehlgeschlagen: %s" % (quelle, out[-300:])
+        meta = {"spiel": g["name"], "stand": stand, "gesichert": jetzt, "snapshot": snapshot}
+        os.rename(tmp, ziel)
+    with open(meta_pfad, "w") as f:
+        json.dump(meta, f, indent=1)
+    # Aufraeumen: die neuesten STAENDE_BEHALTEN bleiben.
+    # `schonen`: der Stand, auf den --zurueck gerade wechselt, ist oft der aelteste und
+    # wuerde sonst genau in dem Moment geloescht, in dem er gebraucht wird.
+    for alt in [x for x in staende(g["name"]) if x.get("stand") not in schonen][STAENDE_BEHALTEN:]:
+        shutil.rmtree(_stand_ordner(g["name"], alt["stand"]), ignore_errors=True)
+    return True, "Stand %s aufgehoben" % stand
+
+
+def stand_zurueckspielen(g, stand):
+    """Programm aus dem aufgehobenen Stand zurueck an seinen Ort. --delete, damit keine
+    Dateien der neueren Version liegen bleiben; Konfiguration und Token geschuetzt."""
+    u = g.get("update") or {}
+    quelle = os.path.join(_stand_ordner(g["name"], stand), "programm")
+    if not os.path.isdir(quelle):
+        return False, "Stand %s liegt nicht vor" % stand
+    for teil in _teile(u):
+        q = os.path.join(quelle, teil)
+        if not os.path.isdir(q):
+            continue
+        # --checksum: nach dem Update zaehlt der Inhalt, nicht Groesse und Zeitstempel.
+        # Gleich grosse Dateien mit gleicher Sekunde wuerden sonst still uebersprungen.
+        rc, out = lauf(["rsync", "-a", "--checksum", "--delete"] + RSYNC_SCHUTZ.get(teil, []) +
+                       [q.rstrip("/") + "/", os.path.join(u["dir"], teil).rstrip("/") + "/"],
+                       timeout=3600)
+        if rc != 0:
+            return False, "Zurueckspielen von %s fehlgeschlagen: %s" % (teil or "Programm", out[-300:])
+    rc, out = lauf(["chown", "-R", "%s:%s" % (u["user"], u["user"]), u["dir"]], timeout=600)
+    if rc != 0:
+        return False, "chown fehlgeschlagen: " + out[-300:]
+    return True, "Programm auf %s zurueckgesetzt" % stand
+
+
+def gehalten(name):
+    """Stand, auf dem das Spiel nach --zurueck festgehalten wird, oder None."""
+    try:
+        with open(os.path.join(_stand_ordner(name), HALTEN)) as f:
+            return f.read().strip() or "?"
+    except OSError:
+        return None
+
+
+def halten_setzen(name, stand):
+    os.makedirs(_stand_ordner(name), exist_ok=True)
+    with open(os.path.join(_stand_ordner(name), HALTEN), "w") as f:
+        f.write(stand + "\n")
+
+
+def halten_loesen(name):
+    try:
+        os.unlink(os.path.join(_stand_ordner(name), HALTEN))
+        return True
+    except OSError:
+        return False
+
+
+def _snapshot_datei(name, ausgabe):
+    """Relativer Pfad des eben angelegten Schnappschusses aus der Arbiter-Ausgabe
+    ('[snapshot:<g>] vor-einspielen/<g>/<welt>-<ts>.tar.gz ok'), sonst None."""
+    m = re.findall(r"\[snapshot:%s\] (\S+\.tar\.gz) ok" % re.escape(name), ausgabe or "")
+    return m[-1] if m else None
 
 
 # ── Ablauf je Spiel ────────────────────────────────────────────
@@ -375,6 +649,16 @@ def aktualisieren(name, live, probestart=True, mods=False):
             sagen("   WARNUNG: Snapshot meldet rc=%d. Naechtlicher Stand und restic bleiben, "
                   "ein FRISCHER Rueckweg fehlt aber. (%s)" % (rc, out.strip()[-200:]))
 
+        if not mods:
+            # Rueckweg fuer das Programm. Anders als beim Schnappschuss IST das ein Abbruch:
+            # die Zusage zum Auto-Update war "jeder Stand laesst sich zurueckdrehen", und
+            # ein Update ohne aufgehobenen Vorgaenger waere genau die Ausnahme davon.
+            ok, meldung = stand_sichern(g, vorher, _snapshot_datei(name, out) if rc == 0 else None)
+            if not ok:
+                sagen("   FEHLER: %s -> nichts eingespielt" % meldung)
+                return 1
+            sagen("   %s (Rueckweg: spiel-aktualisieren %s --zurueck)" % (meldung, name))
+
         sagen("   %s einspielen (%s)" % ("Mods" if mods else "Update",
                                          m.get("kind") if mods else u["kind"]))
         if mods:
@@ -409,6 +693,8 @@ def aktualisieren(name, live, probestart=True, mods=False):
                 sagen("   Stand unveraendert (%s): war bereits aktuell" % nachher)
             else:
                 sagen("   Stand %s -> %s" % (vorher or "?", nachher or "?"))
+            if gehalten(name) and halten_loesen(name):
+                sagen("   Halt aufgehoben: von Hand eingespielt, der Nachtlauf nimmt %s wieder mit" % name)
     finally:
         if wartung_gesetzt:
             arbiter("--wartung-aus", name)
@@ -421,7 +707,11 @@ def aktualisieren(name, live, probestart=True, mods=False):
     if not probestart:
         sagen("%s: fertig (Probestart uebersprungen)" % name)
         return 0
+    return probe_starten(name, g, lief_vorher)
 
+
+def probe_starten(name, g, lief_vorher):
+    """Starten, bis wirklich joinbar warten, Ausgangszustand herstellen. rc 0/1."""
     sagen("   Probestart: der Server muss wirklich joinbar werden")
     rc, out = arbiter("--wake", name, live=True)
     if rc != 0:
@@ -454,6 +744,306 @@ def aktualisieren(name, live, probestart=True, mods=False):
     return 0 if erreichbar else 1
 
 
+# ── Zurueckdrehen ──────────────────────────────────────────────
+
+def staende_zeigen(name):
+    g = spiel(name)
+    if not g:
+        sagen("unbekanntes Spiel '%s'" % name)
+        return 3
+    if name == "minecraft":
+        sagen("minecraft: Paper-Staende stehen als Compose-Sicherungen in /opt/mc "
+              "(docker-compose.yml.vor-paper-<version>-<bau>-*).")
+        for v, b in _paper_staende():
+            print("  %s-%s" % (v, b))
+        return 0
+    ist = stand_lesen(g)
+    halt = gehalten(name)
+    print("%s: installiert %s%s" % (name, ist or "?", ("  [GEHALTEN auf %s]" % halt) if halt else ""))
+    for s in staende(name):
+        print("  %-14s aufgehoben %s  Welt-Schnappschuss: %s%s" % (
+            s.get("stand"), s.get("gesichert"), s.get("snapshot") or "keiner",
+            "  (= installiert)" if s.get("stand") == ist else ""))
+    if not staende(name):
+        print("  (noch keiner: Staende entstehen beim ersten Einspielen nach 2026-11-23)")
+    return 0
+
+
+def _paper_staende():
+    """[(version, bau)] aus den Compose-Sicherungen, neueste zuerst, ohne Doppelte."""
+    gesehen, aus = set(), []
+    for p in sorted(glob.glob("/opt/mc/docker-compose.yml.vor-paper-*"), reverse=True):
+        m = re.search(r"vor-paper-([0-9][0-9.]*)-(\d+)-\d+$", p)
+        if m and m.groups() not in gesehen:
+            gesehen.add(m.groups())
+            aus.append(m.groups())
+    return aus
+
+
+def zurueck(name, ziel, mit_welt, live, probestart=True):
+    """Programm (bei Factorio mit Mods) auf einen aufgehobenen Stand, wahlweise mit Welt.
+    Dieselben Schutzschritte wie beim Einspielen: niemand wird gestoert, Wartung,
+    herunterfahren, sichern, probeweise starten."""
+    g = spiel(name)
+    if not g:
+        sagen("unbekanntes Spiel '%s'" % name)
+        return 3
+    if name == "minecraft":
+        if mit_welt:
+            sagen("minecraft: --mit-welt gibt es hier nicht. Innerhalb einer Version laedt ein "
+                  "aelterer Paper-Bau die Welt unveraendert; ein Wechsel der Hauptversion "
+                  "zurueck braucht die Welt-Sicherung von Hand (arbiter --list-snapshots minecraft).")
+            return 3
+        kandidaten = _paper_staende()
+        if ziel:
+            kandidaten = [k for k in kandidaten if "%s-%s" % k == ziel]
+        if not kandidaten:
+            sagen("minecraft: kein Paper-Stand %s gefunden (spiel-aktualisieren minecraft --staende)"
+                  % (ziel or ""))
+            return 1
+        v, b = kandidaten[0]
+        cmd = [PAPER, "--version", v, "--bau", b] + (["--live"] if live else [])
+        sagen("minecraft: Paper zurueck auf %s Bau %s ueber %s" % (v, b, os.path.basename(PAPER)))
+        rc, out = lauf(cmd, timeout=1800)
+        for z in out.strip().splitlines()[-6:]:
+            sagen("   " + z)
+        if rc == 0 and live:
+            halten_setzen(name, "%s-%s" % (v, b))
+        return 4 if rc == 3 else rc
+
+    ist = stand_lesen(g)
+    kandidaten = [s for s in staende(name) if s.get("stand") != ist]
+    if ziel:
+        kandidaten = [s for s in kandidaten if s.get("stand") == ziel]
+    if not kandidaten:
+        sagen("%s: kein aufgehobener Stand%s ausser dem installierten (%s). "
+              "Liste: spiel-aktualisieren %s --staende"
+              % (name, (" '%s'" % ziel) if ziel else "", ist or "?", name))
+        return 1
+    s = kandidaten[0]
+    snapshot = s.get("snapshot")
+    if mit_welt and not snapshot:
+        sagen("%s: zu Stand %s ist kein Welt-Schnappschuss vermerkt, --mit-welt geht nicht. "
+              "Ohne --mit-welt bleibt die Welt, oder von Hand: arbiter --list-snapshots %s"
+              % (name, s["stand"], name))
+        return 1
+    if mit_welt:
+        # Vorab pruefen, ob es die Datei noch gibt (Rotation 30 je Welt): erst NACH dem
+        # Programmtausch festzustellen, dass die Welt fehlt, liesse einen halben Rueckweg.
+        rc, out = arbiter("--list-snapshots", name)
+        if snapshot not in out:
+            sagen("%s: der Schnappschuss %s ist nicht mehr da (rotiert?) -> nichts angefasst"
+                  % (name, snapshot))
+            return 1
+
+    z = zustand(name)
+    if z.get("error"):
+        sagen("%s: Zustand nicht lesbar (%s) -> abgebrochen" % (name, z["error"]))
+        return 1
+    if (z.get("players") or 0) > 0:
+        sagen("%s: es spielen gerade %d Person(en). Nichts angefasst." % (name, z["players"]))
+        return 4
+    lief_vorher = bool(z.get("service_active"))
+    sagen("%s: %s -> %s%s, Server %s%s" % (
+        name, ist or "?", s["stand"], " mit Welt %s" % snapshot if mit_welt else " (Welt bleibt)",
+        "laeuft" if lief_vorher else "schlaeft", "" if live else "  [TROCKENLAUF, --live fehlt]"))
+    if not live:
+        sagen("   wuerde: Wartung setzen, %saktuellen Stand %s aufheben, Programm%s zurueckspielen, "
+              "%shalten, probeweise starten" % ("Server stoppen, " if lief_vorher else "", ist,
+                                                " und Mods" if (g.get("update") or {}).get("kind") == "factorio" else "",
+                                                "Welt einspielen, " if mit_welt else ""))
+        return 0
+
+    sperre = open(os.path.join(BASE, "update-%s.lock" % name), "w")
+    try:
+        fcntl.flock(sperre, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sagen("%s: ein Update laeuft bereits" % name)
+        return 1
+    wartung_gesetzt = False
+    try:
+        rc, out = arbiter("--wartung-an", name, "--grund", "Rueckweg laeuft (spiel-aktualisieren)")
+        if rc != 0:
+            sagen("%s: Wartung liess sich nicht setzen -> abgebrochen (%s)" % (name, out[-200:]))
+            return 1
+        wartung_gesetzt = True
+        if lief_vorher:
+            sagen("   Server herunterfahren")
+            arbiter("--sleep", name, live=True)
+            time.sleep(5)
+        rc, out = arbiter("--snapshot", name, "--topf", "vor-einspielen", "--wer", "system:zurueck", live=True)
+        # Den abgeloesten Stand ebenfalls aufheben: so fuehrt derselbe Befehl wieder vorwaerts.
+        ok, meldung = stand_sichern(g, ist, _snapshot_datei(name, out) if rc == 0 else None,
+                                    schonen=(s["stand"],))
+        if not ok:
+            sagen("   FEHLER: %s -> nichts zurueckgespielt" % meldung)
+            return 1
+        sagen("   " + meldung)
+        ok, meldung = stand_zurueckspielen(g, s["stand"])
+        if not ok:
+            sagen("   FEHLER: %s" % meldung)
+            return 1
+        sagen("   " + meldung)
+        ok, meldung = nach_update(g.get("update") or {}, False)
+        if not ok:
+            sagen("   FEHLER in der Nacharbeit: %s" % meldung)
+            return 1
+        if mit_welt:
+            rc, out = arbiter("--restore", name, snapshot, live=True)
+            if rc != 0:
+                sagen("   FEHLER: Welt liess sich nicht einspielen (rc=%d): %s" % (rc, out.strip()[-200:]))
+                return 1
+            sagen("   Welt %s eingespielt (der Stand davor liegt in vor-einspielen)" % snapshot)
+        halten_setzen(name, s["stand"])
+        sagen("   gehalten auf %s: der Nachtlauf laesst %s aus bis "
+              "'spiel-aktualisieren %s --freigeben'" % (s["stand"], name, name))
+    finally:
+        if wartung_gesetzt:
+            arbiter("--wartung-aus", name)
+            sagen("   Wartung geloest")
+        try:
+            fcntl.flock(sperre, fcntl.LOCK_UN)
+        except Exception:
+            pass
+    if not probestart:
+        return 0
+    return probe_starten(name, g, lief_vorher)
+
+
+# ── Nachtlauf ──────────────────────────────────────────────────
+
+def _versionen_lesen():
+    """(spiele, fehler). spiele = versionen.json['spiele'], wenn frisch genug."""
+    try:
+        with open(VERSIONEN_FILE) as f:
+            v = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, "versionen.json nicht lesbar (%s)" % e
+    try:
+        stand = calendar.timegm(time.strptime(v["stand"], "%Y-%m-%dT%H:%M:%SZ"))
+    except (KeyError, ValueError):
+        return None, "versionen.json ohne lesbaren Zeitstempel"
+    alter = time.time() - stand
+    if alter > VERSIONEN_MAX_ALTER_S:
+        return None, ("versionen.json ist %d h alt, der Waechter auf host lief heute nicht; "
+                      "ohne frische Messung wird nichts eingespielt" % (alter // 3600))
+    return v.get("spiele") or {}, None
+
+
+def _versionen_nachtragen(name, mods=False):
+    """Nach erfolgreichem Einspielen den Eintrag als aktuell markieren, damit die
+    Admin-Seite nicht bis zur naechsten Messung 'hinterher' zeigt."""
+    try:
+        with open(VERSIONEN_FILE) as f:
+            v = json.load(f)
+        e = (v.get("spiele") or {}).get(name)
+        if not e:
+            return
+        if mods:
+            e["mods_hinterher"] = []
+        else:
+            e["installiert"], e["hinterher"] = e.get("aktuell"), False
+        tmp = VERSIONEN_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(v, f, indent=1)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, VERSIONEN_FILE)
+    except (OSError, ValueError):
+        pass
+
+
+def _ist_sprung(name, e):
+    """Patch oder Sprung? Ein Sprung migriert die Welt unumkehrbar und bleibt beim Owner.
+    Steam-Builds kennen keine Serie: dort entscheidet der Hersteller, sie gelten als Patch."""
+    alt, neu = e.get("installiert"), e.get("aktuell")
+    if name == "factorio":
+        return _serie(alt) != _serie(neu)
+    if name == "minecraft":
+        # '26.2-134' -> '26.2'. paper-aktualisieren bleibt ohnehin in seiner Linie, das hier
+        # haelt nur die Meldung ehrlich, falls der Waechter einmal die naechste Linie misst.
+        return (alt or "").split("-")[0] != (neu or "").split("-")[0]
+    return False
+
+
+def auto(live, als_json=False):
+    """Nachtlauf. Nur was laut Waechter hinterherliegt, nur Patches, nur ohne Spieler,
+    nichts Gehaltenes. Jedes Spiel einzeln: ein Fehler bei einem haelt die anderen nicht auf."""
+    spiele, fehler = _versionen_lesen()
+    ergebnisse = []
+
+    def merken(name, status, meldung="", von=None, nach=None, art="server"):
+        ergebnisse.append({"spiel": name, "art": art, "status": status, "von": von,
+                           "nach": nach, "meldung": meldung})
+        sagen("auto %s (%s): %s%s" % (name, art, status, (" - " + meldung) if meldung else ""))
+
+    if fehler:
+        merken("*", "fehler", fehler)
+    else:
+        kandidaten = automatische_spiele() + (["minecraft"] if "minecraft" in spiele else [])
+        for name in kandidaten:
+            e = spiele.get(name) or {}
+            if not e.get("hinterher"):
+                continue
+            von, nach = e.get("installiert"), e.get("aktuell")
+            if gehalten(name):
+                merken(name, "gehalten", "nach --zurueck auf %s festgehalten, freigeben mit "
+                       "'spiel-aktualisieren %s --freigeben'" % (gehalten(name), name), von, nach)
+                continue
+            if _ist_sprung(name, e):
+                merken(name, "sprung", "migriert die Welt unumkehrbar, bleibt deine Entscheidung"
+                       + (": spiel-aktualisieren %s --live" % name if name != "minecraft"
+                          else ": paper-aktualisieren --version <v> --bau <n> --live"), von, nach)
+                continue
+            if not live:
+                merken(name, "geplant", "", von, nach)
+                continue
+            if name == "minecraft":
+                rc, out = lauf([PAPER, "--live"], timeout=1800)
+                for z in out.strip().splitlines()[-3:]:
+                    sagen("   " + z)
+            else:
+                rc = aktualisieren(name, True)
+            if rc == 0:
+                _versionen_nachtragen(name)
+                merken(name, "eingespielt", "", von, nach)
+            elif (rc == 4) or (name == "minecraft" and rc == 3):
+                merken(name, "spieler", "es wurde gespielt, naechste Nacht erneut", von, nach)
+            else:
+                merken(name, "fehler", "rc=%d, Einzelheiten: journalctl -u spiel-aktualisieren-auto "
+                       "oder Probelauf 'spiel-aktualisieren %s'" % (rc, name), von, nach)
+        for g in registry():
+            m = ((g.get("update") or {}).get("mods") or {})
+            e = spiele.get(g["name"]) or {}
+            if m.get("kind") != "workshop" or not e.get("mods_hinterher"):
+                continue
+            name, anzahl = g["name"], len(e["mods_hinterher"])
+            if not live:
+                merken(name, "geplant", "%d Mod(s)" % anzahl, art="mods")
+                continue
+            rc = aktualisieren(name, True, mods=True)
+            if rc == 0:
+                _versionen_nachtragen(name, mods=True)
+                merken(name, "eingespielt", "%d Mod(s)" % anzahl, art="mods")
+            elif rc == 4:
+                merken(name, "spieler", "es wurde gespielt, naechste Nacht erneut", art="mods")
+            else:
+                merken(name, "fehler", "rc=%d" % rc, art="mods")
+
+    bericht = {"stand": time.strftime("%Y-%m-%dT%H:%M:%S"), "live": live, "ergebnisse": ergebnisse}
+    if live:
+        try:
+            with open(AUTO_ERGEBNIS + ".tmp", "w") as f:
+                json.dump(bericht, f, indent=1)
+            os.chmod(AUTO_ERGEBNIS + ".tmp", 0o644)
+            os.replace(AUTO_ERGEBNIS + ".tmp", AUTO_ERGEBNIS)
+        except OSError:
+            pass
+    if als_json:
+        # Letzte Zeile, damit der Aufrufer (Waechter auf host) sie ohne Parser findet.
+        print(json.dumps(bericht, ensure_ascii=False))
+    return 1 if any(x["status"] == "fehler" for x in ergebnisse) else 0
+
+
 def main():
     args = [a for a in sys.argv[1:]]
     live = "--live" in args
@@ -470,10 +1060,32 @@ def main():
               file=sys.stderr)
         return 1
 
+    if "--nur-pruefen" in args and "--json" in args:
+        print(json.dumps(wege_json()))
+        return 0
     if "--nur-pruefen" in args:
         for g in registry():
             pruefen(g["name"])
         return 0
+
+    if "--auto" in args:
+        return auto(live, als_json="--json" in args)
+    if "--staende" in args:
+        return max([staende_zeigen(n) for n in namen] or [1])
+    if "--freigeben" in args:
+        for n in namen:
+            sagen("%s: %s" % (n, "Halt aufgehoben, der Nachtlauf nimmt es wieder mit"
+                              if halten_loesen(n) else "war nicht gehalten"))
+        return 0 if namen else 1
+    if "--zurueck" in args:
+        i = args.index("--zurueck")
+        ziel = args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("-") else None
+        spiele_namen = [n for n in namen if n != ziel]
+        if len(spiele_namen) != 1:
+            print("--zurueck braucht genau ein Spiel: spiel-aktualisieren <spiel> --zurueck "
+                  "[<stand>] [--mit-welt] --live", file=sys.stderr)
+            return 1
+        return zurueck(spiele_namen[0], ziel, "--mit-welt" in args, live, probestart)
 
     if "--alle" in args:
         namen = ([g["name"] for g in registry()

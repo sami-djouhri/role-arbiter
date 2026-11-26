@@ -204,6 +204,17 @@ chk(not st2["v"] and s.get("lab_idle_since") is None,"8b aktive Sitzung -> kein 
 m.lab_session_active=lambda:False; st3={"v":False}; m.stop_lab_graceful=lambda lab:(st3.update(v=True) or True)
 s=m.tick(base(reservation="lab",lab_since=time.time()-9e4,lab_idle_since=time.time()-9999),False,False)
 chk(not st3["v"],"8c reserviertes Lab -> Idle-Auto-Off geschuetzt")
+# 8c2 --stop-lab, graceful scheitert (kein Guest-Agent) -> False, Zustand bleibt (bis 2026-11-26: "Node idle", rc 0)
+m.lab_running=lambda:[210]; m.stop_lab_graceful=lambda lab:False
+s=base(reservation="lab",lab_since=123.0); r=m.cmd_stop_lab(s)
+chk(r is False and s["reservation"]=="lab" and s["lab_since"]==123.0,"8c2 --stop-lab gescheitert -> False, Reservierung und lab_since bleiben")
+# 8c3 --stop-lab gelingt -> True, Node idle
+m.stop_lab_graceful=lambda lab:True
+s=base(reservation="lab",lab_since=123.0); r=m.cmd_stop_lab(s)
+chk(r is True and s["reservation"]=="none" and s["lab_since"] is None,"8c3 --stop-lab gelungen -> True, Node idle")
+# 8c4 kein Lab laeuft -> True (nichts zu tun ist kein Fehler)
+m.lab_running=lambda:[]
+s=base(reservation="none"); chk(m.cmd_stop_lab(s) is True,"8c4 --stop-lab ohne laufendes Lab -> True")
 # --- Lab-Start-Vorrang (blocking_role: nur belegte Rolle blockiert) ---
 m.lab_running=lambda:[]
 m.GAMES=[{"name":"dayz","kind":"lxc-systemd","ctid":204,"service":"x","probe":{"type":"a2s","ip":"1","port":1},"min_free_mb":100,"idle_timeout_s":900}]

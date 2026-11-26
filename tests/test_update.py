@@ -8,7 +8,7 @@ selbst ist nicht die Stelle, an der ein Update gefaehrlich wird.
 
 Aufruf:  python3 tests/test_update.py
 """
-import importlib.util, json, os, sys, tempfile, unittest
+import importlib.util, json, os, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WERKZEUG = next(
@@ -64,6 +64,9 @@ def load(tmpdir, registry=None):
         json.dump(registry or REGISTRY, f)
     m.PROBE_INTERVALL_S = 0
     m.PROBE_TIMEOUT_S = 1
+    m.STAENDE_DIR = os.path.join(tmpdir, "staende")
+    m.VERSIONEN_FILE = os.path.join(tmpdir, "versionen.json")
+    m.AUTO_ERGEBNIS = os.path.join(tmpdir, "auto-update.json")
     return m
 
 
@@ -109,8 +112,17 @@ class Attrappe:
             self.schritte.append(("plan:" if trocken else "") + "factorio-download")
             return self.update_ok, "entpackt"
 
+        # Eigene Liste statt self.schritte: stand_lesen oben zaehlt die Schritte.
+        self.gesichert = []
+        self.sichern_ok = True
+
+        def stand_sichern(g, stand, snapshot=None, schonen=()):
+            self.gesichert.append((g["name"], stand, len(self.schritte)))
+            return self.sichern_ok, "Stand %s aufgehoben" % stand
+
         m.arbiter, m.zustand, m.stand_lesen = arbiter, zustand, stand_lesen
         m.update_steam, m.update_factorio = update_steam, update_factorio
+        m.stand_sichern = stand_sichern
         m.os.geteuid = lambda: 0
 
 
@@ -353,6 +365,411 @@ class StandLesen(unittest.TestCase):
             json.dump({"name": "base", "version": "2.0.77"}, f)
         g = {"update": {"kind": "factorio", "dir": os.path.join(self.tmp, "factorio")}}
         self.assertEqual(self.m.stand_lesen(g), "2.0.77")
+
+
+class FactorioMitPortalMods(unittest.TestCase):
+    """Factorio 2.0 -> 2.1: eine Mod fuer 2.0 laedt 2.1 nicht, und die Welt verlangt jede
+    ihrer Mods. Programm und Mods muessen zusammen wechseln, und scheitert der Mod-Abruf
+    (am 2026-11-22 echt: factorio.com lehnte den Token ab), darf am laufenden Stand noch
+    nichts veraendert sein. Geprueft wird das echte update_factorio, nur curl, tar und
+    der Mod-Abruf sind Attrappen."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.m = load(self.tmp)
+        self.basis = os.path.join(self.tmp, "home", "factorio")
+        self._version(self.basis, "2.0.77")
+        os.makedirs(os.path.join(self.basis, "mods"))
+        for datei, inhalt in (("mod-list.json", '{"mods": ["alt"]}'),
+                              ("mod-fetch.env", "FACTORIO_TOKEN=x"),
+                              ("mod-settings.dat", "s")):
+            with open(os.path.join(self.basis, "mods", datei), "w") as f:
+                f.write(inhalt)
+        # Welt namens 'neu' mit eigenem Mod-Satz: darf vom Tausch nie getroffen werden.
+        os.makedirs(os.path.join(self.basis, "mods-neu"))
+        self.u = {"kind": "factorio", "user": "factorio", "dir": self.basis,
+                  "url": "https://example.invalid/headless",
+                  "portal_mods": {"skript": "/s/fetch-mods.py", "liste": "/s/liste.json"}}
+        self.schritte = []
+        self.neu = "2.1.24"
+        self.abruf_ok = True
+
+        def lauf(cmd, timeout=1800, eingabe=None):
+            self.schritte.append(cmd[0] if cmd[0] != "tar" else "tar " + cmd[-1])
+            if cmd[0] == "tar":
+                ziel = cmd[-1]
+                if ziel == os.path.dirname(self.basis):
+                    self._version(self.basis, self.neu)
+                else:
+                    self._version(os.path.join(ziel, "factorio"), self.neu)
+            if cmd[0] == "runuser":
+                self.schritte[-1] = "abruf " + cmd[cmd.index("--game-version") + 1]
+                if not self.abruf_ok:
+                    return 1, "urllib.error.HTTPError: HTTP Error 403: Forbidden"
+                mods_dir = cmd[cmd.index("--mods-dir") + 1]
+                with open(os.path.join(mods_dir, "mod-list.json"), "w") as f:
+                    f.write('{"mods": ["neu"]}')
+            return 0, ""
+
+        self.m.lauf = lauf
+
+    def _version(self, verzeichnis, version):
+        d = os.path.join(verzeichnis, "data", "base")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "info.json"), "w") as f:
+            json.dump({"version": version}, f)
+
+    def _modliste(self):
+        with open(os.path.join(self.basis, "mods", "mod-list.json")) as f:
+            return f.read()
+
+    def test_erfolg_tauscht_programm_und_mods(self):
+        ok, meldung = self.m.update_factorio(self.u, False)
+        self.assertTrue(ok, meldung)
+        self.assertEqual(self.m._factorio_version(self.basis), "2.1.24")
+        self.assertIn("neu", self._modliste())
+        rueckweg = os.path.join(self.basis, "mods.vor-2.0.77")
+        self.assertTrue(os.path.isfile(os.path.join(rueckweg, "mod-list.json")))
+        self.assertFalse(os.path.exists(os.path.join(rueckweg, "mod-fetch.env")),
+                         "der Rueckweg soll keine Kopie der Zugangsdaten tragen")
+        self.assertTrue(os.path.isfile(os.path.join(self.basis, "mods", "mod-fetch.env")))
+
+    def test_mods_kommen_vor_dem_entpacken_und_fuer_die_neue_serie(self):
+        self.m.update_factorio(self.u, False)
+        abruf = self.schritte.index("abruf 2.1")
+        live = self.schritte.index("tar " + os.path.dirname(self.basis))
+        self.assertLess(abruf, live)
+
+    def test_gescheiterter_abruf_laesst_alles_wie_es_war(self):
+        self.abruf_ok = False
+        ok, meldung = self.m.update_factorio(self.u, False)
+        self.assertFalse(ok)
+        self.assertIn("Token", meldung)
+        self.assertIn("2.0.77", meldung)
+        self.assertEqual(self.m._factorio_version(self.basis), "2.0.77")
+        self.assertIn("alt", self._modliste())
+        self.assertFalse(os.path.exists(os.path.join(self.basis, "mods.neu")))
+        self.assertNotIn("tar " + os.path.dirname(self.basis), self.schritte)
+
+    def test_gleiche_version_fasst_nichts_an(self):
+        self.neu = "2.0.77"
+        ok, meldung = self.m.update_factorio(self.u, False)
+        self.assertTrue(ok)
+        self.assertIn("bereits", meldung)
+        self.assertFalse(any(s.startswith("abruf") for s in self.schritte))
+        self.assertIn("alt", self._modliste())
+
+    def test_welt_mit_namen_neu_bleibt_unberuehrt(self):
+        self.m.update_factorio(self.u, False)
+        self.assertTrue(os.path.isdir(os.path.join(self.basis, "mods-neu")))
+
+    def test_ohne_portal_mods_bleiben_die_mods_liegen(self):
+        del self.u["portal_mods"]
+        ok, _ = self.m.update_factorio(self.u, False)
+        self.assertTrue(ok)
+        self.assertIn("alt", self._modliste())
+        self.assertFalse(os.path.exists(os.path.join(self.basis, "mods.vor-2.0.77")))
+
+    def test_arbeitsverzeichnis_wird_aufgeraeumt(self):
+        self.m.update_factorio(self.u, False)
+        self.assertEqual([d for d in os.listdir(os.path.dirname(self.basis))
+                          if d.startswith(".update-")], [])
+
+
+class RueckwegVorDemEinspielen(unittest.TestCase):
+    """Zusage zum Auto-Update (Owner 2026-11-23): jeder eingespielte Stand laesst sich
+    zurueckdrehen. Ohne aufgehobenen Vorgaenger darf deshalb nichts eingespielt werden."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.m = load(self.tmp)
+        self.a = Attrappe(self.m)
+
+    def test_stand_wird_vor_dem_update_aufgehoben(self):
+        self.m.aktualisieren("valheim", live=True)
+        self.assertEqual(len(self.a.gesichert), 1)
+        name, stand, schritt = self.a.gesichert[0]
+        self.assertEqual(name, "valheim")
+        self.assertLessEqual(schritt, self.a.schritte.index("steamcmd:896660"),
+                             "aufgehoben, bevor SteamCMD lief")
+
+    def test_ohne_rueckweg_kein_update(self):
+        self.a.sichern_ok = False
+        rc = self.m.aktualisieren("valheim", live=True)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("steamcmd:896660", self.a.schritte)
+        self.assertIn("--wartung-aus valheim", self.a.schritte, "Wartung faellt trotzdem")
+
+    def test_mod_update_hebt_kein_programm_auf(self):
+        m = load(tempfile.mkdtemp(), REGISTRY_MODS)
+        a = Attrappe(m)
+        m.update_workshop_mods = lambda mm, trocken: (True, "ok")
+        m.mod_stand = lambda mm: {}
+        m.aktualisieren("terraria", live=True, mods=True)
+        self.assertEqual(a.gesichert, [])
+
+    def test_einspielen_von_hand_hebt_den_halt_auf(self):
+        self.m.halten_setzen("valheim", "alt")
+        self.m.aktualisieren("valheim", live=True)
+        self.assertIsNone(self.m.gehalten("valheim"))
+
+
+class StaendeAufDerPlatte(unittest.TestCase):
+    """Echtes Sichern und Zurueckspielen mit rsync in Wegwerf-Verzeichnissen."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.m = load(self.tmp)
+        self.basis = os.path.join(self.tmp, "factorio")
+        self.g = {"name": "factorio", "update": {"kind": "factorio", "user": "nobody",
+                                                 "dir": self.basis}}
+        self._schreiben("bin/x64/factorio", "programm-alt")
+        self._schreiben("data/base/info.json", '{"version": "2.1.24"}')
+        self._schreiben("data/server-settings.json", "EINSTELLUNGEN")
+        self._schreiben("data/server-settings.example.json", "beispiel-alt")
+        self._schreiben("mods/mod-list.json", "liste-alt")
+        self._schreiben("mods/mod-fetch.env", "TOKEN")
+        self._schreiben("saves/greenleaf-se.zip", "WELT")
+        echt = self.m.lauf
+        # chown auf 'nobody' gelingt als normaler Nutzer nicht und ist hier nicht Gegenstand.
+        self.m.lauf = lambda cmd, **kw: (0, "") if cmd[0] == "chown" else echt(cmd, **kw)
+
+    def _schreiben(self, rel, inhalt):
+        p = os.path.join(self.basis, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(inhalt)
+
+    def _lesen(self, rel):
+        with open(os.path.join(self.basis, rel)) as f:
+            return f.read()
+
+    def test_sichern_nimmt_programm_aber_weder_welt_noch_token(self):
+        ok, meldung = self.m.stand_sichern(self.g, "2.1.24", "vor-einspielen/factorio/a.tar.gz")
+        self.assertTrue(ok, meldung)
+        prog = os.path.join(self.m.STAENDE_DIR, "factorio", "2.1.24", "programm")
+        self.assertTrue(os.path.isfile(os.path.join(prog, "bin", "x64", "factorio")))
+        self.assertFalse(os.path.exists(os.path.join(prog, "saves")), "Welt gehoert nicht dazu")
+        self.assertFalse(os.path.exists(os.path.join(prog, "mods", "mod-fetch.env")),
+                         "kein Zugangsschluessel in der Kopie")
+        self.assertEqual(self.m.staende("factorio")[0]["snapshot"], "vor-einspielen/factorio/a.tar.gz")
+
+    def test_zurueckspielen_schuetzt_einstellungen_welt_und_token(self):
+        self.m.stand_sichern(self.g, "2.1.24")
+        # Update simulieren: neues Programm, neue Datei, geaenderte Einstellungen.
+        self._schreiben("bin/x64/factorio", "programm-neu")
+        self._schreiben("data/recycler/info.json", "{}")
+        self._schreiben("data/server-settings.json", "EINSTELLUNGEN-GEAENDERT")
+        self._schreiben("data/server-settings.example.json", "beispiel-neu")
+        self._schreiben("mods/mod-list.json", "liste-neu")
+        self._schreiben("saves/greenleaf-se.zip", "WELT-WEITERGESPIELT")
+        ok, meldung = self.m.stand_zurueckspielen(self.g, "2.1.24")
+        self.assertTrue(ok, meldung)
+        self.assertEqual(self._lesen("bin/x64/factorio"), "programm-alt")
+        self.assertFalse(os.path.exists(os.path.join(self.basis, "data", "recycler")),
+                         "Dateien der neueren Version muessen weg")
+        self.assertEqual(self._lesen("data/server-settings.example.json"), "beispiel-alt")
+        self.assertEqual(self._lesen("data/server-settings.json"), "EINSTELLUNGEN-GEAENDERT")
+        self.assertEqual(self._lesen("mods/mod-list.json"), "liste-alt")
+        self.assertEqual(self._lesen("mods/mod-fetch.env"), "TOKEN")
+        self.assertEqual(self._lesen("saves/greenleaf-se.zip"), "WELT-WEITERGESPIELT")
+
+    def _alt_machen(self, stand, tag):
+        meta = os.path.join(self.m.STAENDE_DIR, "factorio", stand, "meta.json")
+        with open(meta) as f:
+            d = json.load(f)
+        d["gesichert"] = "2026-11-%02dT00:00:00" % tag
+        with open(meta, "w") as f:
+            json.dump(d, f)
+
+    def test_nur_die_neuesten_bleiben_aber_das_ziel_wird_geschont(self):
+        for i, stand in enumerate(["a", "b", "c"]):
+            self.m.stand_sichern(self.g, stand)
+            self._alt_machen(stand, 10 + i)
+        # --zurueck auf a hebt vorher den installierten Stand d auf: a ist der aelteste.
+        self.m.stand_sichern(self.g, "d", schonen=("a",))
+        uebrig = sorted(s["stand"] for s in self.m.staende("factorio"))
+        self.assertEqual(uebrig, ["a", "b", "c", "d"],
+                         "Ziel von --zurueck darf nicht weggeraeumt werden")
+        # Ohne Schonung gilt wieder: die neuesten drei.
+        self._alt_machen("d", 13)
+        self.m.stand_sichern(self.g, "e")
+        self.assertEqual(sorted(s["stand"] for s in self.m.staende("factorio")), ["c", "d", "e"])
+
+
+class Zurueckdrehen(unittest.TestCase):
+    """--zurueck: dieselben Schutzschritte wie das Einspielen, und nichts darf halb passieren."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.m = load(self.tmp)
+        self.a = Attrappe(self.m)
+        self.a.stand = ["neu"]
+        self.m.staende = lambda name: [{"stand": "neu"}, {"stand": "alt", "snapshot": "vor-einspielen/valheim/w-1.tar.gz"}]
+        self.getauscht = []
+        self.m.stand_zurueckspielen = lambda g, stand: (self.getauscht.append((stand, len(self.a.schritte))) or (True, "ok"))
+        self.liste = "vor-einspielen/valheim/w-1.tar.gz"
+        echt = self.a.m.arbiter
+
+        def arbiter(*args, live=False):
+            if args[0] == "--list-snapshots":
+                return 0, '{"snapshots": [{"file": "%s"}]}' % self.liste
+            if args[0] == "--snapshot":
+                echt(*args, live=live)
+                return 0, "[snapshot:valheim] vor-einspielen/valheim/w-2.tar.gz ok (1M)"
+            return echt(*args, live=live)
+
+        self.m.arbiter = arbiter
+
+    def test_ohne_ziel_der_juengste_nicht_installierte(self):
+        self.assertEqual(self.m.zurueck("valheim", None, False, live=True), 0)
+        self.assertEqual(self.getauscht[0][0], "alt")
+        self.assertEqual(self.m.gehalten("valheim"), "alt", "der Nachtlauf darf nicht sofort wieder hochziehen")
+
+    def test_installierter_stand_wird_vorher_aufgehoben_und_ziel_geschont(self):
+        self.m.zurueck("valheim", None, False, live=True)
+        name, stand, schritt = self.a.gesichert[0]
+        self.assertEqual(stand, "neu")
+        self.assertLessEqual(schritt, self.getauscht[0][1], "erst aufheben, dann tauschen")
+
+    def test_wartung_davor_und_danach(self):
+        self.m.zurueck("valheim", None, False, live=True)
+        s = self.a.schritte
+        self.assertTrue(s[0].startswith("--wartung-an valheim"))
+        self.assertIn("--wartung-aus valheim", s)
+
+    def test_ohne_mit_welt_bleibt_die_welt(self):
+        self.m.zurueck("valheim", None, False, live=True)
+        self.assertFalse(any(x.startswith("--restore") for x in self.a.schritte))
+
+    def test_mit_welt_spielt_den_vermerkten_schnappschuss_ein(self):
+        self.m.zurueck("valheim", None, True, live=True)
+        self.assertIn("--restore valheim vor-einspielen/valheim/w-1.tar.gz --live", self.a.schritte)
+
+    def test_rotierter_schnappschuss_bricht_vor_jeder_aenderung_ab(self):
+        self.liste = "vor-einspielen/valheim/anderer.tar.gz"
+        self.assertEqual(self.m.zurueck("valheim", None, True, live=True), 1)
+        self.assertEqual(self.getauscht, [])
+        self.assertEqual(self.a.schritte, [])
+
+    def test_spieler_online_fasst_nichts_an(self):
+        self.a.spieler = 3
+        self.a.laeuft = True
+        self.assertEqual(self.m.zurueck("valheim", None, False, live=True), 4)
+        self.assertEqual(self.getauscht, [])
+
+    def test_unbekannter_stand(self):
+        self.assertEqual(self.m.zurueck("valheim", "gibtsnicht", False, live=True), 1)
+        self.assertEqual(self.getauscht, [])
+
+    def test_trockenlauf_fasst_nichts_an(self):
+        self.assertEqual(self.m.zurueck("valheim", None, True, live=False), 0)
+        self.assertEqual(self.getauscht, [])
+        self.assertIsNone(self.m.gehalten("valheim"))
+
+
+class Nachtlauf(unittest.TestCase):
+    """--auto: nur was hinterherliegt, nur Patches, nichts Gehaltenes, nie bei Spielern."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.m = load(self.tmp)
+        self.aufgerufen = []
+        self.rc = {}
+
+        def aktualisieren(name, live, probestart=True, mods=False):
+            self.aufgerufen.append((name, mods))
+            return self.rc.get(name, 0)
+
+        self.m.aktualisieren = aktualisieren
+
+    def _versionen(self, spiele, alter_s=60):
+        stand = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - alter_s))
+        with open(self.m.VERSIONEN_FILE, "w") as f:
+            json.dump({"stand": stand, "spiele": spiele}, f)
+
+    def _bericht(self):
+        with open(self.m.AUTO_ERGEBNIS) as f:
+            return {(e["spiel"], e["art"]): e for e in json.load(f)["ergebnisse"]}
+
+    def test_alte_messung_spielt_nichts_ein(self):
+        self._versionen({"valheim": {"installiert": "1", "aktuell": "2", "hinterher": True}},
+                        alter_s=8 * 3600)
+        self.assertEqual(self.m.auto(live=True), 1)
+        self.assertEqual(self.aufgerufen, [])
+
+    def test_nur_was_hinterherliegt(self):
+        self._versionen({"valheim": {"installiert": "1", "aktuell": "2", "hinterher": True},
+                         "zomboid": {"installiert": "5", "aktuell": "5", "hinterher": False}})
+        self.assertEqual(self.m.auto(live=True), 0)
+        self.assertEqual(self.aufgerufen, [("valheim", False)])
+        self.assertEqual(self._bericht()[("valheim", "server")]["status"], "eingespielt")
+        with open(self.m.VERSIONEN_FILE) as f:
+            self.assertFalse(json.load(f)["spiele"]["valheim"]["hinterher"])
+
+    def test_factorio_patch_ja_serie_nein(self):
+        self._versionen({"factorio": {"installiert": "2.1.24", "aktuell": "2.1.25", "hinterher": True}})
+        self.m.auto(live=True)
+        self.assertEqual(self.aufgerufen, [("factorio", False)])
+        self.aufgerufen.clear()
+        self._versionen({"factorio": {"installiert": "2.1.25", "aktuell": "2.2.0", "hinterher": True}})
+        self.m.auto(live=True)
+        self.assertEqual(self.aufgerufen, [], "ein Serienwechsel ist ein Sprung")
+        self.assertEqual(self._bericht()[("factorio", "server")]["status"], "sprung")
+
+    def test_gehaltenes_spiel_bleibt_stehen(self):
+        self.m.halten_setzen("valheim", "1")
+        self._versionen({"valheim": {"installiert": "1", "aktuell": "2", "hinterher": True}})
+        self.m.auto(live=True)
+        self.assertEqual(self.aufgerufen, [])
+        self.assertEqual(self._bericht()[("valheim", "server")]["status"], "gehalten")
+
+    def test_spieler_heisst_naechste_nacht_kein_fehler(self):
+        self.rc["valheim"] = 4
+        self._versionen({"valheim": {"installiert": "1", "aktuell": "2", "hinterher": True}})
+        self.assertEqual(self.m.auto(live=True), 0)
+        self.assertEqual(self._bericht()[("valheim", "server")]["status"], "spieler")
+
+    def test_ein_fehler_haelt_die_anderen_nicht_auf(self):
+        self.rc["valheim"] = 1
+        self._versionen({"valheim": {"installiert": "1", "aktuell": "2", "hinterher": True},
+                         "zomboid": {"installiert": "5", "aktuell": "6", "hinterher": True}})
+        self.assertEqual(self.m.auto(live=True), 1)
+        self.assertEqual([n for n, _ in self.aufgerufen], ["valheim", "zomboid"])
+
+    def test_dayz_ohne_weg_wird_nie_angefasst(self):
+        self._versionen({"dayz": {"installiert": "1", "aktuell": "2", "hinterher": True}})
+        self.m.auto(live=True)
+        self.assertEqual(self.aufgerufen, [])
+
+    def test_workshop_mods_im_nachtlauf(self):
+        m = load(tempfile.mkdtemp(), REGISTRY_MODS)
+        aufgerufen = []
+        m.aktualisieren = lambda n, live, probestart=True, mods=False: aufgerufen.append((n, mods)) or 0
+        stand = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(m.VERSIONEN_FILE, "w") as f:
+            json.dump({"stand": stand, "spiele": {"terraria": {"mods_hinterher": ["1"]}}}, f)
+        m.auto(live=True)
+        self.assertEqual(aufgerufen, [("terraria", True)])
+
+    def test_trockenlauf_fasst_nichts_an(self):
+        self._versionen({"valheim": {"installiert": "1", "aktuell": "2", "hinterher": True}})
+        self.m.auto(live=False)
+        self.assertEqual(self.aufgerufen, [])
+        self.assertFalse(os.path.exists(self.m.AUTO_ERGEBNIS))
+
+
+class WegeAlsJson(unittest.TestCase):
+    """Die wake-bridge liest daraus, welches Spiel einen Knopf bekommt. Dieselbe Auswahl
+    wie --alle, sonst bietet die Seite einen Knopf an, den das Werkzeug ablehnt."""
+
+    def test_automatisch_deckt_sich_mit_der_auswahl(self):
+        m = load(tempfile.mkdtemp())
+        wege = {w["name"]: w for w in m.wege_json()}
+        self.assertEqual(sorted(n for n, w in wege.items() if w["automatisch"]),
+                         sorted(m.automatische_spiele()))
+        self.assertEqual(wege["dayz"]["hinweis"], "laedt nicht anonym")
+        self.assertEqual(wege["ohnefeld"]["weg"], "fehlt")
 
 
 if __name__ == "__main__":

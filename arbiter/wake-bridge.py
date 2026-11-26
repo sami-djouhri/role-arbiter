@@ -31,6 +31,14 @@ Endpunkte:
   POST /restore/<game>   Bearer <token>, JSON {"file"}  -> Snapshot zurueckspielen (nur bei
                                          gestopptem Spiel, rc=4 sonst; prerestore-Sicherung vorher)
   POST /snapshots/<game>/delete  Bearer <OWNER-token>, JSON {"file"}  -> Snapshot-Datei loeschen
+  POST /update/<game>  Bearer <OWNER-token>  -> 'spiel-aktualisieren <game> --live' im Hintergrund
+                                         (eigene systemd-Unit, ueberlebt einen Bridge-Neustart).
+                                         202 gestartet, 403 kein Owner, 409 kein automatischer Weg
+                                         oder laeuft schon. Spieler, Wartung, Sicherung, Probestart
+                                         regelt das Werkzeug selbst.
+  GET  /updates                       -> je Spiel: Weg, installiert, aktuell (game-version-watcher
+                                         auf host, versionen.json), letzter Update-Lauf samt
+                                         Logende (kein Token, read-only)
   GET  /status                        -> live status.json (kein Token noetig, read-only)
   GET  /worlds/<game>                 -> Welt-Registry eines Games (kein Token, read-only, live)
   GET  /snapshots/<game>              -> Snapshot-Liste (nightly+manual; kein Token, read-only)
@@ -39,7 +47,7 @@ Endpunkte:
 
 Env: WAKE_BIND (default 192.0.2.10), WAKE_PORT (default 8129), ARBITER (default /opt/game-arbiter/arbiter.py).
 """
-import hmac, json, os, re, subprocess, sys
+import hmac, json, os, re, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -60,6 +68,111 @@ TOKEN_FILE  = BASE + "/wake.token"
 OWNER_TOKEN_FILE = BASE + "/wake.owner.token"
 WER_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,40}$")
 STATUS_FILE = BASE + "/status.json"
+# Updates auf Knopfdruck (2026-11-22). Den Versionsstand misst der game-version-watcher auf
+# host und legt ihn hier ab; den installierten Stand liest das Werkzeug frisch, damit nach
+# einem Update nicht bis zum naechsten Morgen "veraltet" dasteht.
+UPDATE_TOOL = os.environ.get("UPDATE_TOOL", "/usr/local/sbin/spiel-aktualisieren")
+UPDATE_DIR = os.environ.get("UPDATE_STATE_DIR", "/var/lib/spiel-update")
+VERSIONEN_FILE = os.environ.get("VERSIONEN_FILE", BASE + "/versionen.json")
+# Nur fuer die Tests: ohne systemd-run starten. Live laeuft das Update in einer eigenen
+# Unit, sonst wuerde ein Neustart der Bridge (KillMode=control-group) es mitten im
+# Entpacken abschiessen.
+UPDATE_OHNE_SYSTEMD = os.environ.get("UPDATE_OHNE_SYSTEMD") == "1"
+# Ein Lauf ohne Abschlussdatei gilt nach dieser Zeit als abgebrochen (Wirt neu gestartet).
+UPDATE_MAX_S = 6 * 3600
+_update_sperre = threading.Lock()
+_UPDATE_SKRIPT = 'd="$1"; g="$2"; "$3" "$g" --live > "$d/$g.log" 2>&1; echo $? > "$d/$g.rc"'
+
+
+def _json_datei(pfad):
+    try:
+        with open(pfad) as f: return json.load(f)
+    except Exception: return None
+
+
+def update_wege():
+    """[{name, weg, automatisch, installiert, hinweis}] aus 'spiel-aktualisieren --nur-pruefen
+    --json'. Dieselbe Auswahl, die das Werkzeug selbst trifft: eine zweite Liste hier wuerde
+    einen Knopf anbieten, den das Werkzeug dann ablehnt."""
+    try:
+        out = subprocess.check_output([UPDATE_TOOL, "--nur-pruefen", "--json"], timeout=20, text=True)
+        return json.loads(out)
+    except Exception:
+        return []
+
+
+def update_lauf(game):
+    """Zustand des letzten Laufs: laeuft, start, wer, rc, ende, log (Ende)."""
+    start = _json_datei(os.path.join(UPDATE_DIR, game + ".start"))
+    if not start:
+        return None
+    rc_pfad = os.path.join(UPDATE_DIR, game + ".rc")
+    rc, ende = None, None
+    try:
+        with open(rc_pfad) as f: rc = int(f.read().strip() or "1")
+        ende = os.path.getmtime(rc_pfad)
+    except (OSError, ValueError):
+        pass
+    laeuft = rc is None and time.time() - float(start.get("start") or 0) < UPDATE_MAX_S
+    if laeuft and not UPDATE_OHNE_SYSTEMD:
+        laeuft = subprocess.call(["systemctl", "is-active", "--quiet", "spiel-update-" + game]) == 0
+    try:
+        with open(os.path.join(UPDATE_DIR, game + ".log"), errors="replace") as f:
+            log = f.read().splitlines()[-14:]
+    except OSError:
+        log = []
+    return {"laeuft": laeuft, "start": start.get("start"), "wer": start.get("wer"),
+            "rc": rc, "ende": ende, "abgebrochen": rc is None and not laeuft, "log": log}
+
+
+def updates_uebersicht():
+    versionen = _json_datei(VERSIONEN_FILE) or {}
+    gemessen = versionen.get("spiele") or {}
+    spiele = []
+    for w in update_wege():
+        v = gemessen.get(w["name"]) or {}
+        installiert = w.get("installiert") or v.get("installiert")
+        aktuell = v.get("aktuell")
+        if not installiert or not aktuell:
+            hinterher = v.get("hinterher")
+        elif installiert == v.get("installiert"):
+            hinterher = v.get("hinterher")
+        else:
+            # Seit der Messung hat sich der installierte Stand geaendert (Update gelaufen).
+            # Gleich dem gemessenen aktuellen: erledigt. Sonst weiss es erst die naechste Messung.
+            hinterher = False if installiert == aktuell else None
+        spiele.append(dict(w, installiert=installiert, aktuell=aktuell, hinterher=hinterher,
+                           mods_hinterher=v.get("mods_hinterher") or [],
+                           update=update_lauf(w["name"])))
+    return {"gemessen": versionen.get("stand"), "spiele": spiele}
+
+
+def update_starten(game, wer):
+    """(http_code, antwort). Startet das Werkzeug abgekoppelt von der Bridge."""
+    with _update_sperre:
+        weg = next((w for w in update_wege() if w["name"] == game), None)
+        if not weg or not weg.get("automatisch"):
+            return 409, {"error": "kein automatischer Update-Weg",
+                         "hinweis": (weg or {}).get("hinweis", "")}
+        lauf = update_lauf(game)
+        if lauf and lauf["laeuft"]:
+            return 409, {"error": "laeuft bereits", "seit": lauf["start"]}
+        os.makedirs(UPDATE_DIR, exist_ok=True)
+        try: os.unlink(os.path.join(UPDATE_DIR, game + ".rc"))
+        except OSError: pass
+        with open(os.path.join(UPDATE_DIR, game + ".start"), "w") as f:
+            json.dump({"start": time.time(), "wer": wer}, f)
+        befehl = ["bash", "-c", _UPDATE_SKRIPT, "_", UPDATE_DIR, game, UPDATE_TOOL]
+        if UPDATE_OHNE_SYSTEMD:
+            subprocess.Popen(befehl, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            r = subprocess.run(["systemd-run", "--unit", "spiel-update-" + game, "--collect",
+                                "--quiet", "--description", "Spiel-Update " + game, *befehl],
+                               capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                return 500, {"error": "systemd-run: " + (r.stderr or r.stdout).strip()[-200:]}
+        return 202, {"gestartet": game}
 
 def load_token(pfad=None):
     try:
@@ -102,6 +215,8 @@ class H(BaseHTTPRequestHandler):
     def _owner_flags(self):
         return ["--owner"] if self._rolle() == "owner" else []
     def do_GET(self):
+        if self.path == "/updates":
+            return self._send(200, updates_uebersicht())
         if self.path == "/status":
             try:
                 with open(STATUS_FILE) as f: self._send(200, json.load(f))
@@ -264,6 +379,16 @@ class H(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "invalid world id (a-z0-9-, 3-24)"})
                 extra += ["--world", world]
             return self._run(parts[0] + "/" + game, flag, game, *extra)
+        # Update auf Knopfdruck: nur der Owner. Das normale Token tragen Dashboard und
+        # Greenleaf-Bot, und ein Update veraendert den Spielstand unumkehrbar mit.
+        if len(parts) == 2 and parts[0] == "update":
+            if self._rolle() != "owner":
+                return self._send(403, {"error": "Updates startet nur der Owner"})
+            game = parts[1]
+            if game not in known_games():
+                return self._send(400, {"error": "unknown game", "known": known_games()})
+            code, antwort = update_starten(game, self._wer())
+            return self._send(code, antwort)
         # Reservierung an/aus: /reservieren/<game> | /freigeben/<game>. Ein reserviertes Spiel
         # geht nicht von selbst aus und wird nicht verdraengt, im Windows-Lab heisst dasselbe
         # 'Wartungsmodus'. rc=3 = das Spiel wird gerade gar nicht verwaltet (laeuft nicht).

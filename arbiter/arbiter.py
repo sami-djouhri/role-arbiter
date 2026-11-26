@@ -3390,11 +3390,20 @@ def cmd_start_lab(st, reserve):
         audit("[start-lab] Win-Lab gestartet, unreserviert (Idle-Auto-Off nach %ds ohne Sitzung; --stop-lab beendet)" % CFG["lab_idle_timeout_s"])
 
 def cmd_stop_lab(st):
+    """True, wenn danach kein Lab mehr laeuft. Bis 2026-11-26 wurde das Ergebnis von
+    stop_lab_graceful verworfen: eine VM ohne Guest-Agent blieb an, der Zustand sagte
+    trotzdem "Node idle", die Reservierung war weg und Tardis meldete rc=0. Jetzt bleibt
+    der Zustand stehen, wie er ist (das Lab laeuft ja noch), und der Aufruf endet mit 3."""
     lab = lab_running()
-    if lab: stop_lab_graceful(lab)
-    else: audit("[stop-lab] kein Win-Lab laeuft")
-    st["reservation"] = "none"; st["lab_since"] = None
+    if not lab:
+        audit("[stop-lab] kein Win-Lab laeuft")
+    elif not stop_lab_graceful(lab):
+        audit("[stop-lab] FEHLER: Win-Lab %s graceful nicht weg (kein Guest-Agent / leere Shell), "
+              "Zustand unveraendert; hart beenden: --evict-lab --confirm-evict --confirm-hard-evict" % lab)
+        return False
+    st["reservation"] = "none"; st["lab_since"] = None; st["lab_idle_since"] = None
     audit("[stop-lab] Win-Lab beendet (graceful) -> Node idle (MC on-demand, nichts weckt automatisch)")
+    return True
 
 # ---------- Minecraft als on-demand-Rolle (gleichrangig zu den Games) ----------
 def cmd_wake_mc(st):
@@ -3801,7 +3810,7 @@ def main():
     if "--start-mc" in sys.argv:    r=cmd_wake_mc(st); save_state(st); sys.exit(0 if r in START_ERFOLG else 3)
     if "--stop-mc" in sys.argv:     cmd_sleep_mc(st); save_state(st); return
     if "--start-lab" in sys.argv:   cmd_start_lab(st, "--reserve" in sys.argv); save_state(st); return
-    if "--stop-lab" in sys.argv:    cmd_stop_lab(st); save_state(st); return
+    if "--stop-lab" in sys.argv:    ok=cmd_stop_lab(st); save_state(st); sys.exit(0 if ok else 3)
     if "--start-dayz" in sys.argv:  r=cmd_start_game(st, "dayz"); save_state(st); sys.exit(0 if r in START_ERFOLG else 3)   # Alias
     if "--stop-dayz" in sys.argv:   cmd_stop_game(st, "dayz"); save_state(st); return
     if "--reserve-dayz" in sys.argv:
