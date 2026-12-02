@@ -9,7 +9,6 @@ bind = "0.0.0.0:25565"
 # Statische MOTD (on-demand: Backend schlaeft im Normalzustand -> ehrliche "wird gestartet"-Zeile).
 motd = "<green><bold>Greenleaf</bold></green> <gray>: Beitreten startet den Server (~2 Min)</gray>"
 show-max-players = 8
-# Mojang-Auth am Proxy (Connect injiziert die authentifizierte Session -> Whitelist-UUIDs bleiben korrekt).
 online-mode = true
 # Connect-Spieler haben keinen signierten Chat-Key -> aus (sonst Kick). (= altes enforce-secure-profile=false)
 force-key-authentication = false

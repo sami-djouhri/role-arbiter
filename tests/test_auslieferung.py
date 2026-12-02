@@ -140,10 +140,6 @@ t("'ini' trifft eine YAML-Zeile NICHT", GEHEIM in neu2)
 t("und meldet sich als Schluessel ohne Treffer", ohne2 == ["password"], str(ohne2))
 
 print("1c. Windows-Zeilenenden (CRLF) in allen drei Formaten")
-# GSits data.yml traegt CRLF. Ohne '\r?' vor dem '$' matcht keines der Muster, der
-# Scrubber laesst die Datei unangetastet und meldet nichts -- die Fehlerform, die wie
-# Normalbetrieb aussieht. Gefunden am 2026-10-17 durch die eigene
-# 'greift in keiner Datei'-Meldung, nicht beim Lesen des Codes.
 for fmt, zeile, schluessel, erwartet in [
         ("ini",    "RCONPassword=%s\r\n" % RCONPW,          "RCONPassword", "RCONPassword=\r\n"),
         ("quoted", 'password = "%s";  // x\r\n' % GEHEIM,   "password",     'password = "";  // x\r\n'),
@@ -233,10 +229,6 @@ t("das Geheimnis steht also noch im Archiv -- das ist die Grenze",
 t("und die Gegenprobe kann es nicht finden", m._gegenprobe(ziel2, werte2) == [])
 
 print("  5b3. eine breite Regel meldet 'ohne Treffer' je REGEL, nicht je Datei")
-# Am 2026-10-17 lief die Regel 'plugins/*/config.yml' ueber dreissig Dateien im echten
-# Minecraft-Archiv. Je Datei gemeldet ergab das 165 Zeilen "Schluessel ohne Treffer",
-# und damit sagte die Metrik nichts mehr. Verdaechtig ist ein Schluessel, der in KEINER
-# der erfassten Dateien greift -- dann stimmt sein Name oder das Format nicht.
 quelle_breit = os.path.join(tmpd, "q-breit.tar.gz")
 tar_bauen(quelle_breit, {
     "plugins/A/config.yml": ("password: %s\n" % GEHEIM).encode(),
@@ -257,9 +249,6 @@ t("und der Wert wurde trotzdem geleert",
   GEHEIM.encode() not in tar_lesen(ziel_breit)["plugins/A/config.yml"])
 
 print("  5b4. Platzhalter kommen nicht in die Gegenprobe")
-# JobSystems config.yml traegt als Vorgabe das Wort 'password'. Danach zu suchen ergab
-# am 2026-10-17 achtzehn Treffer -- in jeder Datei, die das Wort irgendwo enthaelt --
-# und das saubere Archiv wurde deshalb zurueckgehalten.
 quelle_ph = os.path.join(tmpd, "q-ph.tar.gz")
 tar_bauen(quelle_ph, {
     "plugins/A/config.yml": b"password: password\n",
@@ -473,11 +462,6 @@ t("ein ECHTER Wert hinter '#'-Nachbarn wird weiter gefunden",
   len(m._verdaechtige_zeilen("rconPassword=%s   # erklaert\n" % RCONPW)) == 1)
 
 print("  7a2b. der Pruefer darf das Ergebnis der eigenen Bereinigung nicht melden")
-# Genau das passierte am 2026-10-17: nach dem Bereinigen steht in serverDZ.cfg
-# 'password = "";              // Beitritts-Passwort'. Eine am Zeilenende verankerte
-# Quote-Regex traf das nicht (hinter dem ';' folgt noch der Kommentar), der Wert wurde
-# als '""' gelesen -- zwei Zeichen statt leer -- und DayZ meldete beide frisch
-# bereinigten Zeilen als Fund.
 bereinigt = ('password = "";              // Beitritts-Passwort\n'
              'passwordAdmin = "";       // Admin/RCon-Passwort\n')
 t("bereinigte cfg-Zeilen ergeben keinen Fund",
@@ -565,9 +549,6 @@ t("leeres Ergebnis, kein Absturz", erg["funde"] == 0 and erg["gepruefte"] == [])
 m.PROFILE = {"node": "gamehost", "roles": {}, "ausliefern_dir": AUS}
 
 print("8. load_profile nimmt ausliefern_dir an -- und weist Unsinn ab")
-# Ohne diesen Durchlass waere das Feld in der arbiter.json stumm geblieben: die
-# Funktion kopierte bis 2026-10-17 nur node und roles. Eine Datei, die gelesen wird,
-# ist kein Beleg dafuer, dass ein Feld darin ankommt.
 def profil_mit(inhalt):
     m.BASE = tmpd
     m.AUSLIEFER_STAND = os.path.join(tmpd, "ausliefern.json")

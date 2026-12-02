@@ -143,10 +143,6 @@ class WeltVorbereitung(unittest.TestCase):
             self.assertEqual(welt_cmds, ["/usr/local/bin/" + erwartet], spiel)
 
     def test_gescheiterte_vorbereitung_haelt_den_server_aus(self):
-        # Das ist der wichtigste Test dieser Datei. Bis 2026-10-11 lief der
-        # Skript-Aufruf ungeprueft durch: schlug er fehl, blieb die ZULETZT aktive Welt
-        # eingestellt und der Server startete damit. Spieler landeten in der falschen
-        # Welt, ohne dass irgendwo ein Fehler sichtbar war.
         self._run(rc_fuer_welt=1)
         self.assertFalse(self.m.game_start(self.m.game_by_name("factorio")))
         gestartet = [c for c, _ in self.aufrufe if "systemctl start factorio-server" in c]

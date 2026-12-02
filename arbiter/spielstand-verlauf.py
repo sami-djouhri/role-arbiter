@@ -75,7 +75,6 @@ POLL_S = float(os.environ.get("VERLAUF_POLL_S", "1"))
 # Kein neuer Live-Stand, wenn der letzte juenger ist (der Timer laeuft alle 15 min, ein
 # Autosave-Warten kann ihn bis zu 11 min hinausschieben).
 LIVE_MIN_ABSTAND_S = 600
-# Charaktere, die so kurz vor dem Welt-Autosave geschrieben wurden, gehoeren zur Sitzung.
 SITZUNG_S = 900
 # Ein Rollback kuendigt sich so lange vorher an (wie arbiter --restore --laufend).
 VORWARNUNG_S = int(os.environ.get("VERLAUF_VORWARNUNG_S", "60"))

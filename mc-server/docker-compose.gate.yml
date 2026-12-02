@@ -1,13 +1,3 @@
-# ABGELOEST seit 2026-08-10, NICHT MEHR AKTIV. Die laufende Proxyschicht ist
-# docker-compose.velocity.yml (Velocity 4 + NanoLimbo, "Weg B"); deploy.sh rollt diese aus.
-# Diese Datei bleibt nur als Rueckfallebene liegen. Wer sie ausrollt, kappt den oeffentlichen
-# Zugang, weil sie die Velocity-/Limbo-Container nicht kennt.
-#
-# Historisch: Gate (Lite) + Connect vor dem Paper-Backend.
-# Gate ist leichtgewichtig + IMMER up und haelt den oeffentlichen Connect-Tunnel, auch
-# waehrend mc-poc schlaeft. Das Paper-Backend (mc-poc) wird NICHT mehr von einem Proxy
-# spielergetrieben gestartet, sondern vom mc-arbiter/Orchestrator (RAM-Prio: MC <-> Win-Lab).
-# Ersetzt docker-compose.lazymc.yml. RCON-pw wird beim Deploy aus /opt/mc/.rcon injiziert.
 networks:
   mc-net:
     driver: bridge

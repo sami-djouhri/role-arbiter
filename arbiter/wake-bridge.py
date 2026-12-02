@@ -36,6 +36,11 @@ Endpunkte:
                                          202 gestartet, 403 kein Owner, 409 kein automatischer Weg
                                          oder laeuft schon. Spieler, Wartung, Sicherung, Probestart
                                          regelt das Werkzeug selbst.
+  POST /zurueck/<game> {"stand"} | /halt-loesen/<game> | /welt-hochziehen/<game> {"world"}
+                                         Bearer <OWNER-token> -> spiel-aktualisieren im Hintergrund
+                                         wie /update (dieselbe Unit, dasselbe Protokoll)
+  POST /welt-stand/<game> {"world","stand"}  Bearer <OWNER-token> -> Welt auf einen aufgehobenen
+                                         Stand festlegen, "leitstand" hebt auf (gilt ab Start)
   GET  /updates                       -> je Spiel: Weg, installiert, aktuell (game-version-watcher
                                          auf host, versionen.json), letzter Update-Lauf samt
                                          Logende (kein Token, read-only)
@@ -61,16 +66,9 @@ PORT    = int(os.environ.get("WAKE_PORT", "8129"))
 ARBITER = os.environ.get("ARBITER", "/opt/game-arbiter/arbiter.py")
 BASE    = os.path.dirname(ARBITER)
 TOKEN_FILE  = BASE + "/wake.token"
-# Zweites Token fuer den Owner (2026-10-04). Nur damit gibt es Loeschrechte (Sicherungen
-# und Welten) und die Befreiung von den Tageslimits. Das normale Token tragen Dashboard
-# UND Greenleaf-Bot; wer es hat, soll Sicherungen anlegen und einspielen koennen, aber
-# keine zerstoeren. Fehlt die Datei, kann ueber die Bridge niemand loeschen.
 OWNER_TOKEN_FILE = BASE + "/wake.owner.token"
 WER_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,40}$")
 STATUS_FILE = BASE + "/status.json"
-# Updates auf Knopfdruck (2026-11-22). Den Versionsstand misst der game-version-watcher auf
-# host und legt ihn hier ab; den installierten Stand liest das Werkzeug frisch, damit nach
-# einem Update nicht bis zum naechsten Morgen "veraltet" dasteht.
 UPDATE_TOOL = os.environ.get("UPDATE_TOOL", "/usr/local/sbin/spiel-aktualisieren")
 UPDATE_DIR = os.environ.get("UPDATE_STATE_DIR", "/var/lib/spiel-update")
 VERSIONEN_FILE = os.environ.get("VERSIONEN_FILE", BASE + "/versionen.json")
@@ -81,7 +79,14 @@ UPDATE_OHNE_SYSTEMD = os.environ.get("UPDATE_OHNE_SYSTEMD") == "1"
 # Ein Lauf ohne Abschlussdatei gilt nach dieser Zeit als abgebrochen (Wirt neu gestartet).
 UPDATE_MAX_S = 6 * 3600
 _update_sperre = threading.Lock()
-_UPDATE_SKRIPT = 'd="$1"; g="$2"; "$3" "$g" --live > "$d/$g.log" 2>&1; echo $? > "$d/$g.rc"'
+_UPDATE_SKRIPT = ('d="$1"; g="$2"; t="$3"; shift 3; "$t" "$g" "$@" --live > "$d/$g.log" 2>&1; '
+                  'echo $? > "$d/$g.rc"')
+# Was ueber denselben Hintergrundweg laufen darf (eine Unit je Spiel, ein Protokoll):
+# Einspielen, Zuruecknehmen, Halt loesen, festgelegte Welt hochziehen.
+STAND_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+# Ein Start kann zuerst einen Programmstand einspielen (Stand je Welt, Zomboid ~7 GB).
+# subprocess.run bricht bei Ablauf den Arbiter ab, mitten im Kopieren: deshalb lang.
+START_TIMEOUT_S = 1900
 
 
 def _json_datei(pfad):
@@ -138,8 +143,6 @@ def updates_uebersicht():
         elif installiert == v.get("installiert"):
             hinterher = v.get("hinterher")
         else:
-            # Seit der Messung hat sich der installierte Stand geaendert (Update gelaufen).
-            # Gleich dem gemessenen aktuellen: erledigt. Sonst weiss es erst die naechste Messung.
             hinterher = False if installiert == aktuell else None
         spiele.append(dict(w, installiert=installiert, aktuell=aktuell, hinterher=hinterher,
                            mods_hinterher=v.get("mods_hinterher") or [],
@@ -147,13 +150,17 @@ def updates_uebersicht():
     return {"gemessen": versionen.get("stand"), "spiele": spiele}
 
 
-def update_starten(game, wer):
-    """(http_code, antwort). Startet das Werkzeug abgekoppelt von der Bridge."""
+def update_starten(game, wer, argumente=()):
+    """(http_code, antwort). Startet das Werkzeug abgekoppelt von der Bridge.
+    argumente: leer = einspielen, sonst z.B. ("--zurueck", "<stand>")."""
     with _update_sperre:
         weg = next((w for w in update_wege() if w["name"] == game), None)
         if not weg or not weg.get("automatisch"):
             return 409, {"error": "kein automatischer Update-Weg",
                          "hinweis": (weg or {}).get("hinweis", "")}
+        if argumente[:1] == ("--zurueck",) and argumente[1] not in {
+                x.get("stand") for x in weg.get("staende") or []}:
+            return 409, {"error": "Stand liegt nicht vor"}
         lauf = update_lauf(game)
         if lauf and lauf["laeuft"]:
             return 409, {"error": "laeuft bereits", "seit": lauf["start"]}
@@ -162,7 +169,7 @@ def update_starten(game, wer):
         except OSError: pass
         with open(os.path.join(UPDATE_DIR, game + ".start"), "w") as f:
             json.dump({"start": time.time(), "wer": wer}, f)
-        befehl = ["bash", "-c", _UPDATE_SKRIPT, "_", UPDATE_DIR, game, UPDATE_TOOL]
+        befehl = ["bash", "-c", _UPDATE_SKRIPT, "_", UPDATE_DIR, game, UPDATE_TOOL, *argumente]
         if UPDATE_OHNE_SYSTEMD:
             subprocess.Popen(befehl, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -279,12 +286,6 @@ class H(BaseHTTPRequestHandler):
         # in --list-games). rc==3 = Konflikt (belegte Rolle hat Vorrang) -> Bot zeigt Erzwingen-Button.
         if len(parts) == 2 and parts[0] == "mc" and parts[1] in ("start", "stop"):
             return self._run("mc/" + parts[1], "--start-mc" if parts[1] == "start" else "--stop-mc")
-        # Windows-AD-Lab: /lab/start[?wartung=1] | /lab/stop | /lab/wartung?an=0|1
-        # Bis 2026-08-23 bewusst NICHT exponiert, weil '--start-lab --reserve' damals der
-        # Erzwingen-Modus war: ein Klick im Web haette laufende Spiele beendet. Dieser Modus
-        # ist entfallen, ein Lab-Start weicht heute nur leeren, ungeschuetzten Rollen und
-        # wird sonst abgelehnt (rc=0 mit ABGELEHNT-Zeile im Log). Damit ist der Weg
-        # ungefaehrlich genug fuer einen Knopf im tardis.
         if len(parts) == 2 and parts[0] == "lab":
             if parts[1] == "start":
                 wartung = parse_qs(parsed.query).get("wartung", ["0"])[0].lower() in ("1", "true", "yes")
@@ -378,9 +379,28 @@ class H(BaseHTTPRequestHandler):
                 if not WORLD_ID_RE.match(world):
                     return self._send(400, {"error": "invalid world id (a-z0-9-, 3-24)"})
                 extra += ["--world", world]
-            return self._run(parts[0] + "/" + game, flag, game, *extra)
-        # Update auf Knopfdruck: nur der Owner. Das normale Token tragen Dashboard und
-        # Greenleaf-Bot, und ein Update veraendert den Spielstand unumkehrbar mit.
+            return self._run(parts[0] + "/" + game, flag, game, *extra,
+                             timeout=START_TIMEOUT_S if parts[0] != "sleep" else 180)
+        if len(parts) == 2 and parts[0] in ("zurueck", "halt-loesen", "welt-stand", "welt-hochziehen"):
+            if self._rolle() != "owner":
+                return self._send(403, {"error": "Programmstaende aendert nur der Owner"})
+            game = parts[1]
+            if game not in known_games():
+                return self._send(400, {"error": "unknown game", "known": known_games()})
+            body = self._json_body() or {}
+            stand = str(body.get("stand") or "").strip()
+            welt = str(body.get("world") or "").strip()
+            if parts[0] in ("welt-stand", "welt-hochziehen") and not WORLD_ID_RE.match(welt):
+                return self._send(400, {"error": "invalid world id (a-z0-9-, 3-24)"})
+            if parts[0] in ("zurueck", "welt-stand") and not STAND_RE.match(stand):
+                return self._send(400, {"error": "invalid stand"})
+            if parts[0] == "welt-stand":
+                return self._run("welt-stand/" + game, "--welt-stand", game, welt, stand,
+                                 "--wer", self._wer())
+            argumente = {"zurueck": ("--zurueck", stand), "halt-loesen": ("--freigeben",),
+                         "welt-hochziehen": ("--welt-hochziehen", welt)}[parts[0]]
+            code, antwort = update_starten(game, self._wer(), argumente)
+            return self._send(code, antwort)
         if len(parts) == 2 and parts[0] == "update":
             if self._rolle() != "owner":
                 return self._send(403, {"error": "Updates startet nur der Owner"})

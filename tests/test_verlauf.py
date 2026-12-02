@@ -98,8 +98,6 @@ def charakter_schreiben(steam="76561190000000001", name="Ray", inhalt=b"P"):
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, name + ".plr"), "wb") as f:
         f.write(inhalt * 32)
-    # Wie der echte SSC-Mod: hinter dem gzip-Strom stehen Fuellbytes (gemessen 2026-11-11,
-    # `gzip -t` meldet dafuer rc=2). Ein heiler Charakter mit diesem Schweif muss durchgehen.
     with open(os.path.join(d, name + ".tplr"), "wb") as f:
         f.write(gzip.compress(b"tag-" + inhalt * 10) + b"\x00" * 37)
 

@@ -143,10 +143,6 @@ t("uebernommen", ok is True)
 t("beide Muster stehen im Aufruf",
   "--exclude='plugins/*.jar'" in cmd and "--exclude='plugins/*/libs'" in cmd,
   cmd[-160:])
-# ⚠️ Nicht cmd.find("$d") nehmen: '$d' kommt schon in _COLLECT vor ('d="$d $x"'), also
-# weit VOR dem tar-Aufruf, und die Pruefung waere dann immer falsch. Gemessen wird der
-# tar-Aufruf selbst -- erst der Fehlschlag hat gezeigt, dass die Erwartung daneben lag,
-# nicht der Code.
 tarteil = cmd.split("; tar czf")[-1]
 t("sie stehen VOR den Pfaden (GNU tar wertet sie dann global)",
   tarteil.find("--exclude=") < tarteil.find("$d"), tarteil[:140])

@@ -79,8 +79,6 @@ t("abgelehnt-Summe ist 0", "spiele_sicherung_abgelehnt_gesamt 0" in txt)
 t("Lauf-Zeitstempel gesetzt", "spiele_sicherung_lauf_zeitstempel 1" in txt)
 
 print("3. Ein abgelehnter Stand faellt auf -- und die ALTE Datei liegt noch da")
-# Genau der Fall vom 17.10.: das Archiv existiert, ist aber von gestern, weil der
-# Schrumpf-Schutz den neuen Stand nicht uebernommen hat.
 schreibe(os.path.join(m.GS_DIR, "minecraft.tar.gz"), 4096, alter_s=36 * 3600)
 n = m._sicherung_metrik_schreiben([("minecraft", "minecraft", 1, False),
                                    ("dayz", "chernarus", 0, True)])

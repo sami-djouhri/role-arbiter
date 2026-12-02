@@ -1,9 +1,4 @@
 #!/bin/bash
-# farmwelt-reset.sh, setzt die Multiverse-Ressourcenwelt 'farmwelt' zurueck (neuer Seed).
-# Grief-Schutz-Design (Owner-Modell): die Farmwelt regeneriert periodisch -> Griefing dort ist
-# folgenlos, weil regelmaessig frisch generiert. Spieler in farmwelt werden vorher nach 'hub' teleportiert.
-# Laeuft auf Proxmox-Node .18; RCON via 'pct exec' in LXC 203. Deploy-Ziel: /opt/game-arbiter/farmwelt-reset.sh
-# Zeitplan: systemd farmwelt-reset.timer (woechentlich Mo 05:00), Owner kann Frequenz anpassen.
 set -u
 CTID=203; CT=mc-poc
 rcon(){ pct exec "$CTID" -- docker exec "$CT" rcon-cli "$@"; }

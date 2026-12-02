@@ -58,6 +58,25 @@ Aufruf
                                                  # Programm (und Mods) zurueck; ohne
                                                  # <stand> der zuletzt abgeloeste
     spiel-aktualisieren valheim --freigeben      # Halt nach --zurueck aufheben
+    spiel-aktualisieren valheim --welt-hochziehen <welt> --live
+                                                 # festgelegte Welt auf den Leitstand
+    spiel-aktualisieren valheim --programm-fuer-welt <welt>
+                                                 # nur fuer den Arbiter, beim Start
+
+Stand je Welt (seit 2026-11-28, Owner-Wahl)
+===========================================
+Eine Welt kann auf einen aufgehobenen Programmstand festgelegt werden
+(arbiter --welt-stand <spiel> <welt> <stand>), etwa weil ihre Mods die neue Version
+nicht vertragen oder die Spieler mit einem alten Client spielen. Alle anderen Welten
+folgen dem LEITSTAND: dem Stand, den das letzte Einspielen oder --zurueck hinterlassen
+hat (Datei LEITSTAND im Stand-Ordner). Beim Start ruft der Arbiter
+--programm-fuer-welt, und das spielt den passenden Stand ein, bevor das Welt-Skript
+laeuft. Ohne festgelegte Welt tut dieser Schritt nichts, auch wenn jemand von Hand
+eingespielt hat: der Abgleich greift nur, wenn es etwas abzugleichen gibt.
+Festgelegte Staende und der Leitstand fallen nie der Aufraeum-Regel zum Opfer.
+--welt-hochziehen hebt die Festlegung auf: Wartung, Schnappschuss der Welt, Probestart
+mit dem Leitstand bis joinbar. Scheitert der Probestart, kommen Festlegung und
+Schnappschuss zurueck.
 
 --zurueck laesst die Welt, wie sie ist. Mit --mit-welt kommt zusaetzlich der
 Schnappschuss, der direkt vor dem Abloesen dieses Stands entstand (Fortschritt seitdem
@@ -85,11 +104,10 @@ GAMES_JSON = BASE + "/games.json"
 PROBE_TIMEOUT_S = int(os.environ.get("PROBE_TIMEOUT_S", "300"))
 PROBE_INTERVALL_S = 10
 
-# Aufgehobene Programmstaende: <STAENDE_DIR>/<spiel>/<stand>/{programm/, meta.json}.
-# Gemessen 2026-11-23: zusammen ~10 GB je Satz bei 219 GB frei.
 STAENDE_DIR = os.environ.get("STAENDE_DIR", "/var/lib/spiel-staende")
 STAENDE_BEHALTEN = 3
 HALTEN = "HALTEN"
+LEITSTAND_DATEI = "LEITSTAND"
 # Was vom Programm gesichert wird. Steam: das ganze Installationsverzeichnis (die Welten
 # liegen bei allen Steam-Spielen hier ausserhalb, siehe save.parent in games.json).
 # Factorio: nur bin/, data/ und mods/; saves/, config/ und die Welt-Mod-Saetze mods-<id>
@@ -127,7 +145,30 @@ def arbiter(*args, live=False):
     und nicht an ihm vorbei: er haelt den Lock, fuehrt das audit.log und weiss, in welcher
     Reihenfolge Platzhalter und Server den geteilten Port uebernehmen."""
     cmd = [sys.executable, ARBITER] + list(args) + (["--live"] if live else [])
-    return lauf(cmd, timeout=600)
+    # Ein --wake kann vor dem Start einen Programmtausch ausloesen (STAND_TAUSCH_TIMEOUT_S
+    # 1800 im Arbiter). Mit 600 s wurde dann nur der Arbiter getoetet, sein Kind tauschte
+    # ohne Lock weiter, und der Lauf meldete trotzdem "fertig".
+    return lauf(cmd, timeout=1900 if "--wake" in args else 600)
+
+
+def _probewelt_arg(name):
+    """--world fuer den Schnappschuss vor einem Einspielen: die Welt, die der Probestart
+    danach mit dem neuen Programm laedt (und dabei ins neue Format umschreibt). Ohne
+    Festlegungen ist das die aktive, dann bleibt es beim Aufruf ohne --world."""
+    pw = freie_welt(name)
+    return ["--world", pw] if pw and pw != aktive_welt(name) else []
+
+
+def schlafen_wenn_leer(name):
+    """--sleep, aber nur, wenn niemand spielt. Der Arbiter selbst prueft beim Stopp keine
+    Spieler; die Rueckwege hier laufen nach dem Loesen der Wartung, und in diesem Spalt
+    kann ein Greeter oder /wake das Spiel geweckt haben. True = schlaeft jetzt."""
+    z = zustand(name)
+    if (z.get("players") or 0) > 0:
+        sagen("   NICHT gestoppt: es spielen %d Person(en). Der Rueckweg wartet auf dich." % z["players"])
+        return False
+    arbiter("--sleep", name, live=True)
+    return True
 
 
 def registry():
@@ -191,7 +232,14 @@ def wege_json():
         u = g.get("update") or {}
         aus.append({"name": g["name"], "weg": u.get("kind") or "fehlt",
                     "automatisch": hat_automatischen_weg(g),
-                    "installiert": stand_lesen(g), "hinweis": u.get("hinweis") or ""})
+                    # "installiert" ist der Leitstand: lief zuletzt eine festgelegte Welt,
+                    # liegt ein alter Stand auf der Platte, und die Seite meldete sonst
+                    # "veraltet" fuer ein Spiel, das laengst aktuell ist.
+                    "installiert": leitstand(g), "auf_der_platte": stand_lesen(g),
+                    "staende": [{"stand": s.get("stand"), "gesichert": s.get("gesichert")}
+                                for s in staende(g["name"])],
+                    "festgelegt": festgelegte(g["name"]), "gehalten": gehalten(g["name"]),
+                    "hinweis": u.get("hinweis") or ""})
     return aus
 
 
@@ -483,6 +531,8 @@ def stand_sichern(g, stand, snapshot=None, schonen=()):
     # Aufraeumen: die neuesten STAENDE_BEHALTEN bleiben.
     # `schonen`: der Stand, auf den --zurueck gerade wechselt, ist oft der aelteste und
     # wuerde sonst genau in dem Moment geloescht, in dem er gebraucht wird.
+    # Dazu kommen alle Staende, auf die eine Welt festgelegt ist, und der Leitstand.
+    schonen = set(schonen) | geschont(g["name"])
     for alt in [x for x in staende(g["name"]) if x.get("stand") not in schonen][STAENDE_BEHALTEN:]:
         shutil.rmtree(_stand_ordner(g["name"], alt["stand"]), ignore_errors=True)
     return True, "Stand %s aufgehoben" % stand
@@ -533,6 +583,161 @@ def halten_loesen(name):
         return True
     except OSError:
         return False
+
+
+# ── Stand je Welt ──────────────────────────────────────────────
+
+def leitstand_datei(name):
+    """Der Stand, dem die Welten ohne Festlegung folgen, oder None, solange ihn noch
+    kein Einspielen und kein --zurueck gesetzt hat."""
+    try:
+        with open(os.path.join(_stand_ordner(name), LEITSTAND_DATEI)) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def leitstand(g):
+    """Leitstand, ersatzweise der installierte. Ist eine Welt festgelegt und lief sie
+    zuletzt, liegt ein ALTER Stand auf der Platte; wer dann nach dem installierten
+    fragt, um zu entscheiden, ob ein Update faellig ist, bekaeme die falsche Antwort."""
+    return leitstand_datei(g["name"]) or stand_lesen(g)
+
+
+def leitstand_setzen(name, stand):
+    if not stand:
+        return
+    os.makedirs(_stand_ordner(name), exist_ok=True)
+    with open(os.path.join(_stand_ordner(name), LEITSTAND_DATEI), "w") as f:
+        f.write(stand + "\n")
+
+
+def _welten():
+    try:
+        with open(os.path.join(BASE, "worlds.json")) as f:
+            return json.load(f) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def festgelegte(name):
+    """{welt_id: stand} fuer die Welten dieses Spiels, die auf einen Stand festgelegt sind.
+    Die Festlegung schreibt der Arbiter (--welt-stand), hier wird sie nur gelesen."""
+    eintrag = _welten().get(name) or {}
+    return {w["id"]: str(w["stand"]) for w in eintrag.get("worlds", [])
+            if isinstance(w, dict) and w.get("id") and w.get("stand")}
+
+
+def aktive_welt(name):
+    eintrag = _welten().get(name) or {}
+    ids = [w.get("id") for w in eintrag.get("worlds", []) if isinstance(w, dict)]
+    return eintrag.get("active") if eintrag.get("active") in ids else (ids[0] if ids else None)
+
+
+def freie_welt(name):
+    """Eine Welt, die dem Leitstand folgt: die aktive, wenn sie frei ist, sonst die erste.
+    None, wenn alle festgelegt sind. Fuer Spiele ohne Welt-Liste "" (= ohne --world)."""
+    eintrag = _welten().get(name) or {}
+    ids = [w.get("id") for w in eintrag.get("worlds", []) if isinstance(w, dict) and w.get("id")]
+    if not ids:
+        return ""
+    fest = festgelegte(name)
+    akt = aktive_welt(name)
+    if akt not in fest:
+        return akt
+    return next((w for w in ids if w not in fest), None)
+
+
+def geschont(name):
+    """Staende, die nie weggeraeumt werden: alle festgelegten und der Leitstand."""
+    aus = set(festgelegte(name).values())
+    if leitstand_datei(name):
+        aus.add(leitstand_datei(name))
+    return aus
+
+
+def programm_fuer_welt(name, welt):
+    """Vom Arbiter beim Start gerufen, unter SEINEM Lock: deshalb ruft diese Funktion den
+    Arbiter nie selbst auf. Der Server ist aus. rc 0 = passt (oder nichts zu tun), 1 = der
+    Stand liess sich nicht einstellen, dann startet der Arbiter nicht.
+
+    Lieber gar nicht starten als mit dem falschen Programm: eine festgelegte Welt, die mit
+    dem neuen Stand geladen wird, ist danach oft fuer den alten verloren (Factorio und
+    Valheim schreiben sie beim ersten Speichern im neuen Format)."""
+    g = spiel(name)
+    if not g or not hat_automatischen_weg(g):
+        return 0
+    fest = festgelegte(name)
+    ist = stand_lesen(g)
+    if not fest:
+        # Ohne Festlegung bleibt nur ein Fall: die letzte festgelegte Welt lief zuletzt
+        # (ihr alter Stand liegt auf der Platte) und ihre Festlegung ist inzwischen weg
+        # (--welt-hochziehen, /welt-stand leitstand). Dann muss der Leitstand zurueck, sonst
+        # laufen ab jetzt alle Welten still mit dem alten Programm, und der Nachtlauf haelt
+        # das Spiel fuer aktuell, weil er den Leitstand liest. Erkennbar daran, dass der
+        # installierte Stand selbst ein aufgehobener ist. Hat jemand von Hand eingespielt,
+        # ist der installierte keiner davon: dann bleibt alles, wie es ist.
+        leit = leitstand_datei(name)
+        if not leit or not ist or ist == leit \
+                or ist not in {s.get("stand") for s in staende(name)}:
+            return 0
+    if not ist:
+        sagen("%s: installierter Stand nicht lesbar, ohne ihn wird nichts getauscht" % name)
+        return 1
+    if not leitstand_datei(name):
+        # Erste Festlegung seit dem Einbau: was jetzt installiert ist, ist der Leitstand.
+        leitstand_setzen(name, ist)
+    ziel = fest.get(welt) or leitstand_datei(name)
+    if ziel == ist:
+        sagen("%s: Welt %s laeuft mit Stand %s, passt" % (name, welt, ist))
+        return 0
+    if ziel not in {s.get("stand") for s in staende(name)}:
+        sagen("%s: Stand %s fuer Welt %s liegt nicht vor (spiel-aktualisieren %s --staende)"
+              % (name, ziel, welt, name))
+        return 1
+    sperre = open(os.path.join(BASE, "update-%s.lock" % name), "w")
+    try:
+        fcntl.flock(sperre, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sagen("%s: ein Update laeuft gerade, der Stand wird nicht getauscht" % name)
+        return 1
+    try:
+        if ist and ist not in {s.get("stand") for s in staende(name)}:
+            ok, meldung = stand_sichern(g, ist, schonen=(ziel,))
+            if not ok:
+                sagen("%s: %s -> Stand bleibt %s" % (name, meldung, ist))
+                return 1
+            sagen("%s: %s" % (name, meldung))
+        ok, meldung = stand_zurueckspielen(g, ziel)
+        if not ok:
+            sagen("%s: %s" % (name, meldung))
+            return 1
+        ok, meldung = nach_update(g.get("update") or {}, False)
+        if not ok:
+            sagen("%s: Nacharbeit: %s" % (name, meldung))
+            return 1
+        sagen("%s: Welt %s, Programm %s -> %s%s" % (
+            name, welt, ist or "?", ziel, "" if welt in fest else " (Leitstand)"))
+        return 0
+    finally:
+        try:
+            fcntl.flock(sperre, fcntl.LOCK_UN)
+        except Exception:
+            pass
+
+
+def _leitstand_vorher(g, ist):
+    """Welcher Stand wird beim Einspielen oder Zuruecknehmen abgeloest? Der Leitstand,
+    nicht zwingend der installierte. (stand, fehler)."""
+    leit = leitstand_datei(g["name"])
+    if not leit or leit == ist:
+        return ist, None
+    if leit not in {s.get("stand") for s in staende(g["name"])}:
+        # Ohne diese Pruefung kopierte stand_sichern das INSTALLIERTE Programm unter dem
+        # Namen des Leitstands weg: ein Rueckweg, der etwas anderes einspielt, als er sagt.
+        return None, ("Leitstand %s liegt nicht als Stand vor, installiert ist %s"
+                      % (leit, ist or "?"))
+    return leit, None
 
 
 def _snapshot_datei(name, ausgabe):
@@ -603,6 +808,14 @@ def aktualisieren(name, live, probestart=True, mods=False):
         return 4
     lief_vorher = bool(z.get("service_active"))
     vorher = mod_stand(m) if mods else stand_lesen(g)
+    abgeloest = vorher
+    if not mods:
+        # Lief zuletzt eine festgelegte Welt, liegt ihr alter Stand auf der Platte. Abgeloest
+        # wird trotzdem der Leitstand: er ist es, dem die freien Welten bisher folgten.
+        abgeloest, fehler = _leitstand_vorher(g, vorher)
+        if fehler:
+            sagen("%s: %s -> nichts angefasst" % (name, fehler))
+            return 1
     sagen("%s: %s, Server %s%s" % (
         name,
         ("%d Workshop-Mod(s) installiert" % len(vorher)) if mods else ("Stand %s" % (vorher or "unbekannt")),
@@ -641,7 +854,8 @@ def aktualisieren(name, live, probestart=True, mods=False):
         sagen("   Welt-Schnappschuss anlegen")
         # Topf vor-einspielen, nicht manuell: das ist eine Sicherung vor einer Aenderung,
         # keine Admin-Sicherung, und zaehlt deshalb nicht gegen deren Tageslimit.
-        rc, out = arbiter("--snapshot", name, "--topf", "vor-einspielen", "--wer", "system:update", live=True)
+        rc, out = arbiter("--snapshot", name, *_probewelt_arg(name), "--topf", "vor-einspielen",
+                          "--wer", "system:update", live=True)
         if rc != 0:
             # Kein Abbruch: die Welt liegt zusaetzlich im naechtlichen Schnappschuss und im
             # restic-Satz. Aber es gehoert in den Bericht, damit niemand glaubt, es haenge
@@ -653,7 +867,7 @@ def aktualisieren(name, live, probestart=True, mods=False):
             # Rueckweg fuer das Programm. Anders als beim Schnappschuss IST das ein Abbruch:
             # die Zusage zum Auto-Update war "jeder Stand laesst sich zurueckdrehen", und
             # ein Update ohne aufgehobenen Vorgaenger waere genau die Ausnahme davon.
-            ok, meldung = stand_sichern(g, vorher, _snapshot_datei(name, out) if rc == 0 else None)
+            ok, meldung = stand_sichern(g, abgeloest, _snapshot_datei(name, out) if rc == 0 else None)
             if not ok:
                 sagen("   FEHLER: %s -> nichts eingespielt" % meldung)
                 return 1
@@ -689,10 +903,15 @@ def aktualisieren(name, live, probestart=True, mods=False):
                 sagen("   Kein Mod-Stand veraendert: alle waren bereits aktuell")
         else:
             nachher = stand_lesen(g)
-            if vorher and nachher and vorher == nachher:
+            if abgeloest and nachher and abgeloest == nachher:
                 sagen("   Stand unveraendert (%s): war bereits aktuell" % nachher)
             else:
-                sagen("   Stand %s -> %s" % (vorher or "?", nachher or "?"))
+                sagen("   Stand %s -> %s" % (abgeloest or "?", nachher or "?"))
+            leitstand_setzen(name, nachher)
+            fest = festgelegte(name)
+            if fest:
+                sagen("   festgelegt bleiben: %s" % ", ".join(
+                    "%s auf %s" % (w, st) for w, st in sorted(fest.items())))
             if gehalten(name) and halten_loesen(name):
                 sagen("   Halt aufgehoben: von Hand eingespielt, der Nachtlauf nimmt %s wieder mit" % name)
     finally:
@@ -710,10 +929,31 @@ def aktualisieren(name, live, probestart=True, mods=False):
     return probe_starten(name, g, lief_vorher)
 
 
-def probe_starten(name, g, lief_vorher):
-    """Starten, bis wirklich joinbar warten, Ausgangszustand herstellen. rc 0/1."""
-    sagen("   Probestart: der Server muss wirklich joinbar werden")
-    rc, out = arbiter("--wake", name, live=True)
+def probe_starten(name, g, lief_vorher, welt=None):
+    """Starten, bis wirklich joinbar warten, Ausgangszustand herstellen. rc 0/1.
+
+    Geprueft wird der LEITSTAND, also mit einer Welt ohne Festlegung. Mit der aktiven Welt
+    zu starten, waere falsch, sobald sie festgelegt ist: der Arbiter spielte dann ihren
+    alten Stand ein, und der Probestart bewiese nur, dass der alte noch laeuft. Weicht die
+    Probewelt von der aktiven ab, wird die aktive danach wieder eingestellt."""
+    vorher_aktiv = aktive_welt(name)
+    if welt is None:
+        welt = freie_welt(name)
+        if welt is None:
+            sagen("   kein Probestart: alle Welten sind auf einen Stand festgelegt, keine "
+                  "laeuft mit dem neuen. Die naechste Welt ohne Festlegung zeigt ihn.")
+            if lief_vorher:
+                # Ausgangszustand: das Einspielen hat den Server gestoppt, er lief vorher.
+                sagen("   Ausgangszustand: Server wieder starten")
+                rc, out = arbiter("--wake", name, *(["--world", vorher_aktiv] if vorher_aktiv else []),
+                                  live=True)
+                if rc != 0:
+                    sagen("   FEHLER: Neustart abgelehnt (%s)" % (out.strip().splitlines() or ["?"])[-1][:200])
+                    return 1
+            return 0
+    sagen("   Probestart%s: der Server muss wirklich joinbar werden"
+          % ((" mit Welt %s" % welt) if welt else ""))
+    rc, out = arbiter("--wake", name, *(["--world", welt] if welt else []), live=True)
     if rc != 0:
         letzte = (out.strip().splitlines() or ["ohne Ausgabe"])[-1]
         sagen("   FEHLER: Start abgelehnt (%s)" % letzte[:200])
@@ -735,9 +975,17 @@ def probe_starten(name, g, lief_vorher):
         sagen("   NICHT joinbar innerhalb von %ds. Ursache lesen: journalctl -u %s -n 50"
               % (PROBE_TIMEOUT_S, g.get("service") or name))
 
-    if not lief_vorher:
+    if welt and vorher_aktiv and welt != vorher_aktiv:
+        sagen("   aktive Welt zurueck auf %s" % vorher_aktiv)
+        if not schlafen_wenn_leer(name):
+            pass
+        elif lief_vorher:
+            arbiter("--wake", name, "--world", vorher_aktiv, live=True)
+        else:
+            arbiter("--welt-aktiv", name, vorher_aktiv, live=True)
+    elif not lief_vorher:
         sagen("   wieder schlafen legen (Ausgangszustand)")
-        arbiter("--sleep", name, live=True)
+        schlafen_wenn_leer(name)
 
     sagen("%s: %s" % (name, "fertig" if erreichbar else "FERTIG, ABER OHNE BELEG: der Server "
                       "kam im Probestart nicht hoch"))
@@ -811,7 +1059,11 @@ def zurueck(name, ziel, mit_welt, live, probestart=True):
             halten_setzen(name, "%s-%s" % (v, b))
         return 4 if rc == 3 else rc
 
-    ist = stand_lesen(g)
+    installiert = stand_lesen(g)
+    ist, fehler = _leitstand_vorher(g, installiert)
+    if fehler:
+        sagen("%s: %s -> nichts angefasst" % (name, fehler))
+        return 1
     kandidaten = [s for s in staende(name) if s.get("stand") != ist]
     if ziel:
         kandidaten = [s for s in kandidaten if s.get("stand") == ziel]
@@ -871,7 +1123,8 @@ def zurueck(name, ziel, mit_welt, live, probestart=True):
             sagen("   Server herunterfahren")
             arbiter("--sleep", name, live=True)
             time.sleep(5)
-        rc, out = arbiter("--snapshot", name, "--topf", "vor-einspielen", "--wer", "system:zurueck", live=True)
+        rc, out = arbiter("--snapshot", name, *_probewelt_arg(name), "--topf", "vor-einspielen",
+                          "--wer", "system:zurueck", live=True)
         # Den abgeloesten Stand ebenfalls aufheben: so fuehrt derselbe Befehl wieder vorwaerts.
         ok, meldung = stand_sichern(g, ist, _snapshot_datei(name, out) if rc == 0 else None,
                                     schonen=(s["stand"],))
@@ -894,6 +1147,7 @@ def zurueck(name, ziel, mit_welt, live, probestart=True):
                 sagen("   FEHLER: Welt liess sich nicht einspielen (rc=%d): %s" % (rc, out.strip()[-200:]))
                 return 1
             sagen("   Welt %s eingespielt (der Stand davor liegt in vor-einspielen)" % snapshot)
+        leitstand_setzen(name, s["stand"])
         halten_setzen(name, s["stand"])
         sagen("   gehalten auf %s: der Nachtlauf laesst %s aus bis "
               "'spiel-aktualisieren %s --freigeben'" % (s["stand"], name, name))
@@ -908,6 +1162,107 @@ def zurueck(name, ziel, mit_welt, live, probestart=True):
     if not probestart:
         return 0
     return probe_starten(name, g, lief_vorher)
+
+
+# ── Welt hochziehen ────────────────────────────────────────────
+
+def welt_hochziehen(name, welt, live):
+    """Eine festgelegte Welt auf den Leitstand bringen, mit Netz.
+
+    Ablauf: niemand spielt, Wartung, herunterfahren, Schnappschuss DIESER Welt (Pflicht:
+    ohne ihn kein Rueckweg, denn der neue Stand schreibt die Welt beim ersten Speichern
+    um), Festlegung aufheben, Probestart mit dieser Welt bis joinbar. Kommt sie nicht
+    hoch, wird die Festlegung wiederhergestellt und der Schnappschuss eingespielt.
+    rc 0 fertig · 1 Fehler (zurueckgerollt) · 3 nichts zu tun · 4 es wird gespielt."""
+    g = spiel(name)
+    if not g:
+        sagen("unbekanntes Spiel '%s'" % name)
+        return 3
+    alt = festgelegte(name).get(welt)
+    if not alt:
+        sagen("%s: Welt %s ist auf keinen Stand festgelegt, sie folgt schon dem Leitstand %s"
+              % (name, welt, leitstand(g) or "?"))
+        return 3
+    ziel = leitstand(g)
+    z = zustand(name)
+    if z.get("error"):
+        sagen("%s: Zustand nicht lesbar (%s) -> abgebrochen" % (name, z["error"]))
+        return 1
+    if (z.get("players") or 0) > 0:
+        sagen("%s: es spielen gerade %d Person(en). Nichts angefasst." % (name, z["players"]))
+        return 4
+    lief_vorher = bool(z.get("service_active"))
+    vorher_aktiv = aktive_welt(name)
+    sagen("%s: Welt %s von Stand %s auf %s, Server %s%s" % (
+        name, welt, alt, ziel or "?", "laeuft" if lief_vorher else "schlaeft",
+        "" if live else "  [TROCKENLAUF, --live fehlt]"))
+    if not live:
+        sagen("   wuerde: Wartung setzen, %sWelt %s sichern, Festlegung aufheben, mit %s "
+              "probeweise starten, bei Fehler Festlegung und Sicherung zurueck"
+              % ("Server stoppen, " if lief_vorher else "", welt, ziel))
+        return 0
+
+    sperre = open(os.path.join(BASE, "update-%s.lock" % name), "w")
+    try:
+        fcntl.flock(sperre, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sagen("%s: ein Update laeuft bereits" % name)
+        return 1
+    wartung_gesetzt = False
+    try:
+        rc, out = arbiter("--wartung-an", name, "--grund", "Welt %s wird hochgezogen" % welt)
+        if rc != 0:
+            sagen("%s: Wartung liess sich nicht setzen -> abgebrochen (%s)" % (name, out[-200:]))
+            return 1
+        wartung_gesetzt = True
+        if lief_vorher:
+            sagen("   Server herunterfahren")
+            arbiter("--sleep", name, live=True)
+            time.sleep(5)
+        rc, out = arbiter("--snapshot", name, "--world", welt, "--topf", "vor-einspielen",
+                          "--wer", "system:hochziehen", live=True)
+        snapshot = _snapshot_datei(name, out) if rc == 0 else None
+        if not snapshot:
+            sagen("   FEHLER: Welt %s liess sich nicht sichern (rc=%d) -> nichts angefasst. %s"
+                  % (welt, rc, out.strip()[-200:]))
+            return 1
+        sagen("   Welt gesichert: %s" % snapshot)
+        rc, out = arbiter("--welt-stand", name, welt, "leitstand", live=True)
+        if rc != 0:
+            sagen("   FEHLER: Festlegung liess sich nicht aufheben: %s" % out.strip()[-200:])
+            return 1
+        sagen("   Festlegung aufgehoben")
+    finally:
+        if wartung_gesetzt:
+            arbiter("--wartung-aus", name)
+            sagen("   Wartung geloest")
+        try:
+            fcntl.flock(sperre, fcntl.LOCK_UN)
+        except Exception:
+            pass
+
+    # Probestart IMMER mit dieser Welt, danach die vorher aktive wieder einstellen.
+    rc = probe_starten(name, g, False, welt=welt)
+    if rc != 0:
+        sagen("   Rueckweg: Festlegung auf %s und Sicherung %s zurueck" % (alt, snapshot))
+        arbiter("--welt-stand", name, welt, alt, live=True)
+        if not schlafen_wenn_leer(name):
+            sagen("   Sicherung NICHT eingespielt, solange gespielt wird. Danach von Hand: "
+                  "arbiter --restore %s %s --live" % (name, snapshot))
+            rc2 = 0
+        else:
+            rc2, out = arbiter("--restore", name, snapshot, live=True)
+        if rc2 != 0:
+            sagen("   FEHLER: Sicherung liess sich nicht einspielen (rc=%d), von Hand: "
+                  "arbiter --restore %s %s --live" % (rc2, name, snapshot))
+    if vorher_aktiv and vorher_aktiv != welt:
+        arbiter("--welt-aktiv", name, vorher_aktiv, live=True)
+    if lief_vorher:
+        sagen("   Ausgangszustand: Server wieder starten")
+        arbiter("--wake", name, *(["--world", vorher_aktiv] if vorher_aktiv else []), live=True)
+    sagen("%s: %s" % (name, "Welt %s laeuft jetzt mit %s" % (welt, ziel) if rc == 0
+                      else "Welt %s bleibt auf %s" % (welt, alt)))
+    return rc
 
 
 # ── Nachtlauf ──────────────────────────────────────────────────
@@ -985,6 +1340,12 @@ def auto(live, als_json=False):
             if not e.get("hinterher"):
                 continue
             von, nach = e.get("installiert"), e.get("aktuell")
+            if nach and leitstand_datei(name) == nach:
+                # Der Waechter liest den Stand auf der Platte. Lief zuletzt eine festgelegte
+                # Welt, ist das ihr alter Stand, obwohl der Leitstand laengst aktuell ist.
+                merken(name, "aktuell", "Leitstand ist %s, auf der Platte liegt der Stand "
+                       "einer festgelegten Welt" % nach, von, nach)
+                continue
             if gehalten(name):
                 merken(name, "gehalten", "nach --zurueck auf %s festgehalten, freigeben mit "
                        "'spiel-aktualisieren %s --freigeben'" % (gehalten(name), name), von, nach)
@@ -1068,6 +1429,23 @@ def main():
             pruefen(g["name"])
         return 0
 
+    if "--programm-fuer-welt" in args:
+        i = args.index("--programm-fuer-welt")
+        welt = args[i + 1] if i + 1 < len(args) else ""
+        spiele_namen = [n for n in namen if n != welt]
+        if len(spiele_namen) != 1 or not re.match(r"^[a-z0-9-]{3,24}$", welt):
+            print("--programm-fuer-welt braucht genau ein Spiel und eine Welt", file=sys.stderr)
+            return 1
+        return programm_fuer_welt(spiele_namen[0], welt)
+    if "--welt-hochziehen" in args:
+        i = args.index("--welt-hochziehen")
+        welt = args[i + 1] if i + 1 < len(args) else ""
+        spiele_namen = [n for n in namen if n != welt]
+        if len(spiele_namen) != 1 or not re.match(r"^[a-z0-9-]{3,24}$", welt):
+            print("--welt-hochziehen braucht genau ein Spiel und eine Welt: "
+                  "spiel-aktualisieren <spiel> --welt-hochziehen <welt> --live", file=sys.stderr)
+            return 1
+        return welt_hochziehen(spiele_namen[0], welt, live)
     if "--auto" in args:
         return auto(live, als_json="--json" in args)
     if "--staende" in args:

@@ -1,37 +1,4 @@
 #!/bin/bash
-# welten-schnappschuss.sh -- naechtliche Welt-Sicherung auf dem Spiele-VPS.
-#
-# Drei Schritte, die frueher auf zwei Hosts verteilt waren:
-#   1. Der Arbiter tart je Spiel die Welt nach /var/backups/game-saves/ (feste Ziele,
-#      mit Welt-Pruefung und Schrumpf-Schutz -- ein kaputter Stand verdraengt keinen guten).
-#   2. Diese Tars gehen in den Ordner, aus dem die Clan-Seite die Welten-Downloads
-#      ausliefert -- und zwar BEREINIGT, siehe unten.
-#   3. Ein Pruefblick in die ausgelieferten Archive: bleibt dort ein Zugangsdatum uebrig?
-# manual/ und die Toepfe bleiben aussen vor: das sind Sicherungen, keine Downloads.
-#
-# Warum ueberhaupt Tars, wo restic doch /home sichert: restic ist die Katastrophen-Kopie der
-# LEBENDEN Welt -- roh und ungeprueft. Diese Archive sind zweierlei: das, was ein Mitglied von
-# der Clan-Seite herunterladen kann, UND der einzige gepruefte Stand (Welt-Validierung +
-# Schrumpf-Schutz: ein kaputtes Archiv verdraengt kein gutes).
-#
-# Korrektur 2026-08-27: hier stand, die Archive laegen "NICHT im restic-Pfadsatz". Das war
-# falsch. Die QUELLE /var/backups/game-saves liegt tatsaechlich ausserhalb -- das ZIEL
-# /opt/game-dashboard/worlds aber nicht, denn restic sichert /opt komplett. Die Archive gehen
-# also sehr wohl off-site (gemessen ~350 MB, rund 167 MiB Zuwachs je Lauf).
-# Das ist gewollt und wird bewusst bezahlt: der geprueft-konsistente Stand ist im Ernstfall
-# mehr wert als die rohe Kopie. Aus demselben Grund laeuft dieser Schnappschuss seit dem
-# 27.08. um 04:15 statt 05:20 -- vor restic (04:45) statt danach, sonst ginge immer nur der
-# Stand vom Vortag off-site.
-#
-# Umbau 2026-10-17: Schritt 2 war ein nacktes rsync, das die Sicherung 1:1 zum Download
-# machte. Gemessen standen damit in SIEBEN der neun ausgelieferten Archive Zugangsdaten im
-# Klartext -- das gemeinsame Beitritts-Passwort aller Spiele und die RCON-/Admin-Passwoerter
-# von Zomboid, Avorion und DayZ -- und ladbar waren sie fuer jedes freigeschaltete Mitglied
-# (game-dashboard: require_verified, nicht require_admin). Sichern und Ausliefern sind
-# seither zwei Dinge: 'arbiter.py --ausliefern' packt die Archive um, leert die in der
-# Registry benannten Werte (save.geheim) und liest das Ergebnis zur Gegenprobe noch einmal
-# ganz durch. Was es nicht sauber hinbekommt, wird NICHT ausgeliefert.
-# ⚠️ Deshalb hier kein rsync mehr. Wer es zurueckbaut, baut das Leck zurueck.
 set -euo pipefail
 ARB=/opt/game-arbiter/arbiter.py
 ZIEL=/opt/game-dashboard/worlds
@@ -50,15 +17,6 @@ python3 "$ARB" --live --ausliefern || true
 
 n=$(find "$ZIEL" -name "*.tar.gz" | wc -l)
 
-# "ok: N Archive" allein war eine Zahl ohne Aussage: sie zaehlt DATEIEN und nicht ihr
-# ALTER. Am 2026-10-17 lehnte der Schrumpf-Schutz den Minecraft-Stand ab (legitim, es war
-# tags zuvor eine Welt geloescht worden), die alte Datei blieb liegen, die Zahl blieb bei 9
-# -- und dieser Lauf meldete Erfolg. Die Fehlerzeile stand allein im Journal, das hier
-# fluechtig ist. Der Zustand war dauerhaft: der Schutz vergleicht gegen das
-# liegengebliebene Archiv und greift jede Nacht erneut.
-# Die Zahlen kommen aus denselben Dateien, die der Arbiter gerade geschrieben hat
-# (_sicherung_metrik_schreiben, _auslieferung_metrik_schreiben), damit Meldung und Metrik
-# nicht auseinanderlaufen koennen.
 abgelehnt=$(awk '/^spiele_sicherung_abgelehnt_gesamt /{print $2}' "$PROM_SICHERUNG" 2>/dev/null || true)
 nicht_geliefert=$(awk '/^spiele_auslieferung_fehler_gesamt /{print $2}' "$PROM_AUSLIEFERN" 2>/dev/null || true)
 

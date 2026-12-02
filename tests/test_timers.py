@@ -10,20 +10,8 @@ Aufruf:  python3 tests/test_timers.py
 """
 import importlib.util, json, os, sys, tempfile, time, unittest
 
-# Mehrere Tests setzen self.m.time.sleep = No-op. self.m.time ist das GLOBALE time-Modul,
-# der Eingriff blieb also nach dem Lauf stehen und liess in jedem spaeter geladenen
-# Testmodul jede Wartezeit ausfallen (gefunden 2026-10-04 an test_bridge_rechte).
 _ECHTES_SLEEP = time.sleep
 unittest.addModuleCleanup(lambda: setattr(time, "sleep", _ECHTES_SLEEP))
-# Der addModuleCleanup oben reicht NICHT, gemessen am 2026-10-11: unittest registriert
-# ihn beim IMPORT dieser Datei, importiert bei 'discover' aber alle Testmodule vor dem
-# ersten Test und raeumt die Cleanup-Liste beim ERSTEN Modulwechsel ab. Liegt ein Modul
-# alphabetisch davor (test_registry), ist der Cleanup also schon verbraucht, bevor hier
-# der erste Test laeuft, und danach setzt ihn niemand mehr zurueck. Sichtbar wurde das
-# als zwei rote Tests in test_toepfe, die allein gestartet gruen sind: dessen Tagesstaende
-# und Tageslimits brauchen echte Zeitabstaende in den Dateinamen. Deshalb hier zusaetzlich
-# ein Helfer, der je TEST zurueckstellt. Das Tueckische war nicht der Fehlschlag, sondern
-# dass er wie ein Befund ueber die Snapshot-Logik aussah.
 def sleep_aus(fall):
     """time.sleep fuer die Dauer EINES Tests stilllegen und danach sicher zuruecksetzen.
     Wiederhergestellt wird _ECHTES_SLEEP und nicht der Wert von vorher: haette ein
@@ -52,13 +40,6 @@ def load_arbiter(tmpdir):
     m.AUDIT_LOG = os.path.join(tmpdir, "audit.log")
     m.STATUS_FILE = os.path.join(tmpdir, "status.json")
     m.LOCK_FILE = os.path.join(tmpdir, "arbiter.lock")
-    # METRICS_FILE MUSS mit umgebogen werden. Sonst schreiben die Tick-Tests ihre
-    # erfundenen Werte (TickHarness: avail=9000) in die ECHTE Datei des node-exporters,
-    # und ein Testlauf auf dem Wirt verfaelscht die Ueberwachung: gemessen am 2026-08-28
-    # sprang arbiter_speicher_frei_mb von 5786 auf glatte 9000. Schlimmer als der falsche
-    # Messwert ist die Folge, ein solcher Ausreisser setzt spiel_startbar kurz auf 1 und
-    # bricht damit die 6-Stunden-Kette von SpielDauerhaftNichtStartbar ab. Der Alarm wuerde
-    # dann nie feuern, gerade weil jemand die Tests laufen laesst.
     m.METRICS_FILE = os.path.join(tmpdir, "spiele.prom")
     # Platzhalter-Heilung ruft run()/act() direkt (systemctl is-active/start), und die
     # ersetzt dieser Harness nicht. Ohne diese Zeile setzte ein Tick-Test mit greeter_service
@@ -552,6 +533,21 @@ class MehrereSpieleGleichzeitig(unittest.TestCase):
         self.assertNotIn("game_stop:schwer", self.h.calls, "das bespielte laeuft weiter")
         self.assertIn("schwer", self.st["games"])
 
+    def test_gescheiterter_start_ist_kein_erfolg(self):
+        """Programmtausch oder Welt-Skript scheitern: bis 2026-11-30 kam trotzdem
+        'started' zurueck, und die Reservierung liess den Tick es endlos wiederholen."""
+        self.h.avail = 9000
+        self.m.game_start = lambda g, world=None: False
+        r = self.m.cmd_start_game(self.st, "schwer")
+        self.assertEqual(r, "failed")
+        self.assertNotIn("schwer", self.st.get("games") or {})
+
+    def test_neustart_mit_unbekannter_welt_meldet_absage(self):
+        self.h.avail = 9000
+        r = self.m.cmd_restart_game(self.st, "schwer", world="gibtsnicht")
+        self.assertNotIn(r, self.m.START_ERFOLG)
+        self.assertNotIn("game_stop:schwer", self.h.calls, "nichts gestoppt")
+
     def test_start_verdraengt_niemanden_wenn_platz_ist(self):
         self.h.je_spiel["leicht"] = {"running": True, "players": 2}
         self.h.reserviere(self.st, "leicht")
@@ -850,7 +846,7 @@ class AbsageIstKeinErfolg(unittest.TestCase):
         quelle = inspect.getsource(self.m.cmd_start_game)
         rueckgaben = set(re.findall(r'return "([a-z-]+)"', quelle))
         bekannt = set(self.m.START_ERFOLG) | {"no-ram", "unknown", "rejected", "bad-world",
-                                              "wartung"}
+                                              "wartung", "failed"}
         self.assertTrue(rueckgaben, "es muessen Rueckgabewerte gefunden werden")
         self.assertFalse(rueckgaben - bekannt,
                          f"unbedachte Rueckgabe(n): {rueckgaben - bekannt}, Exit-Code pruefen")

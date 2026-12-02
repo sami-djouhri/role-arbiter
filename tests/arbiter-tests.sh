@@ -386,10 +386,6 @@ print("  T11: %d PASS / %d FAIL"%(P,F)); import sys; sys.exit(1 if F else 0)
 PYEOF
 [ $? -eq 0 ] && ok "T11 Welt-Skript-Auswahl gruen" || no "T11 Welt-Skript-Auswahl"
 
-# ACHTUNG, teuer gelernt am 2026-08-22: dieser Aufraeum-Block lief frueher IMMER -- auch dort,
-# wo die Live-Bloecke uebersprungen wurden. Sein '$ARB --live' ist aber kein Aufraeumen, sondern
-# ein echter Tick gegen den echten Zustand: auf dem Spiele-VPS stoppte er prompt alle vier
-# laufenden Server. Eine Testsuite darf den Wirt nicht anfassen, den sie nur pruefen soll.
 if [ "$LIVE_MOEGLICH" = "1" ]; then
   echo; echo "=== Cleanup: on-demand-Grundzustand, MC schlafen, Node idle, Gate up ==="
   $ARB --release >/dev/null 2>&1; $ARB --reset >/dev/null 2>&1

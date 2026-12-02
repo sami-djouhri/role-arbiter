@@ -80,14 +80,10 @@ from datetime import datetime
 
 CFG = {
     "mc_ctid": 203, "mc_container": "mc-poc",
-    # Always-on-Proxyschicht (Weg B, 2026-08-10): Velocity 4 (haelt Connect-Tunnel greenleaf) +
-    # NanoLimbo (Warteraum, haelt den Spieler verbunden waehrend das Backend bootet). Loest Gate Lite ab.
-    # GATE = Velocity = der tunnel-haltende Dienst; LIMBO = NanoLimbo. Beide werden nie vom Arbiter gestoppt.
     "gate_container": "mc-velocity", "limbo_container": "mc-nanolimbo",
     "lab_vmids": [210, 211],
     "min_free_mb_for_mc": 2600,   # MC-Backend-Bedarf ~2.6G; Precheck fuers Wecken
     "lab_idle_timeout_s": 2700,   # unreserviertes Lab: graceful aus nach 45min OHNE aktive Sitzung
-                                  # (idle-basiert via 'query session', NICHT mehr fix seit Start)
     "idle_timeout_s": 1200,       # MC on-demand: 20min leer NACH Nutzung -> auto-off (echte
                                   # Spielerzahl via rcon list). 0 = nie auto-off (immer-online).
     "unused_timeout_s": 900,      # MC geweckt, aber NIE betreten -> nach 15min joinbar+leer auto-off.
@@ -102,8 +98,6 @@ CFG = {
 # wenn der Server wirklich joinbar ist (Probe antwortet) -> die Bootzeit zaehlt nie mit.
 # Je Game via games.json "unused_timeout_s" ueberschreibbar; 0 schaltet ihn ab.
 DEFAULT_UNUSED_TIMEOUT_S = 900
-# Wie lange der angemeldete Bedarf eines frisch gestarteten Spiels mitzaehlt, bevor er
-# im gemessenen freien Speicher sichtbar wird (s. booting_reserve_mb).
 BOOT_RESERVE_S = 180
 
 # Frist, nach der ein Startversuch als gescheitert gilt. 'systemctl start' quittiert bei
@@ -113,10 +107,6 @@ BOOT_RESERVE_S = 180
 # nicht gehalten. 90 s liegt sicher jenseits von systemds StartLimit-Fenster (5 Versuche
 # in 10 s) und unter zwei Tick-Abstaenden, faellt also nie zwischen zwei Durchlaeufe.
 START_QUITTUNG_S = 90
-# Selbstheilung (Vorgabe 2026-10-04): ein laufender Server, der nicht mehr antwortet,
-# wird angekuendigt und neu gestartet: "in 5 Minuten", dann "in 10 Sekunden", dann Stopp
-# (systemd beendet ihn nach TimeoutStopSec notfalls hart) und Start. Antwortet er dazwischen
-# wieder, faellt der Neustart aus. Je Spiel ueberschreibbar in games.json.
 START_FRIST_S = 600        # so lange gilt Schweigen nach einem Start als Hochfahren
 HAENGER_S = 300            # so lange muss er schweigen, bevor angekuendigt wird
 ANKUENDIGUNG_S = 300       # Vorwarnzeit im Spiel ("in 5 Minuten")
@@ -133,22 +123,9 @@ def backoff_s(fehler):
     ein Mensch daran denken muss."""
     return 0 if fehler < 3 else min(1800, 60 * 2 ** (fehler - 3))
 
-# Absage-Texte. Sie stehen hier als Konstanten, weil sie unveraendert bis zum Menschen
-# durchgereicht werden: Arbiter -> audit.log/exit 3 -> wake-bridge -> Dashboard bzw.
-# Discord. Frueher endete jede Absage mit dem Hinweis, ein Superadmin koenne sie per
-# --force uebergehen; seit dem 2026-08-23 gibt es diesen Weg nicht mehr (Ansage:
-# wer spielt, wird nicht gekickt). Eine Absage ist deshalb endgueltig und muss dem
-# Anfragenden sagen, was er stattdessen tun kann, sonst sucht er nach dem Schalter.
 ABSAGE_BELEGT   = "dort wird gerade gespielt und niemand wird aus dem Spiel geworfen."
 ABSAGE_KEIN_RAM = "der Arbeitsspeicher des Wirts reicht dafuer gerade nicht."
 
-# Welche Rueckgaben von cmd_start_game gelten als Erfolg. Bewusst eine POSITIV-Liste:
-# bis zum 2026-08-27 stand hier die Umkehrung (`3 if r in ("rejected","bad-world") else 0`),
-# und weil "no-ram" spaeter dazukam, ohne in dieser Liste zu landen, meldete eine
-# Speicher-Absage rc=0, also Erfolg. Der Spieler sah im Discord einen Ladebalken fuer
-# einen Server, der nie startete. Dasselbe galt fuer "unknown" (vertippter Spielname).
-# Mit einer Positiv-Liste faellt jede kuenftige Rueckgabe auf die Fehlerseite, statt still
-# als Erfolg durchzurutschen.
 START_ERFOLG = ("started", "already-running")
 ABSAGE_NACHSATZ = "Bitte spaeter erneut versuchen: sobald dort niemand mehr spielt, geht es von selbst."
 
@@ -179,15 +156,6 @@ LIMBO = CFG["limbo_container"]
 DRY = True
 _SIM_LAB = None
 
-# --- Host-Profil: was es an DIESEM Ort ueberhaupt gibt --------------------------
-# Der Arbiter laeuft seit 2026-08-22 an zwei Orten: auf Proxmox-Node .18 (Spiele in LXCs,
-# dazu Minecraft und das Windows-Lab) und host-nativ auf dem Spiele-VPS (systemd-Dienste,
-# kein pct/qm, kein MC, kein Lab). Ohne Profil-Datei bleibt alles wie auf .18, deshalb
-# aendert sich dort durch diesen Umbau nichts.
-# mc_gate ist bewusst von minecraft getrennt: die Proxyschicht (Velocity + NanoLimbo) ist
-# ALWAYS-ON und der einzige Weckweg, der ohne Discord auskommt. Wird Minecraft irgendwann ein
-# normales Registry-Spiel, muss roles.minecraft aus -- die Proxyschicht soll trotzdem bewacht
-# bleiben. Ohne eigenen Schalter waere sie in dem Moment stillschweigend unbeaufsichtigt.
 _DEFAULT_PROFILE = {"node": "node18", "roles": {"minecraft": True, "mc_gate": None, "lab": True},
                     "ausliefern_dir": None}
 def load_profile():
@@ -214,18 +182,6 @@ def has_role(name):
         return bool(PROFILE["roles"].get("minecraft", False))   # ohne eigene Angabe: wie bisher
     return bool(wert)
 
-# --- On-Demand-Game-Registry (deklarativ via games.json) ---
-# Jedes Game ist eine schwere Rolle, die MC+Lab verdraengt (reservation=<name>).
-# Neue Games -> games.json-Eintrag, kein Code. Wirkt beim naechsten Tick.
-#
-# Es gibt KEINE eingebaute Vorgabe mehr (2026-10-04). Bis dahin fiel eine leere oder
-# unlesbare Registry auf DayZ in LXC 204 zurueck. Auf Node .18 ist die Registry seit dem
-# Umzug vom 22.08. absichtlich leer, und die Nummer 204 gehoert seit dem 23.08. dem
-# Monitoring-Gast `monitoring2`. Der Arbiter dort hielt damit den zweiten Beobachter fuer
-# einen DayZ-Server, meldete spiel_*{spiel="dayz"} doppelt neben gamehost und haette einen
-# Start- oder Verdraengungsbefehl an LXC 204 gerichtet. Eine leere Liste heisst jetzt
-# "keine Spiele"; eine unlesbare wird laut gemeldet, statt durch ein erfundenes Spiel
-# ersetzt zu werden.
 def load_games():
     try:
         with open(BASE + "/games.json") as fh:
@@ -252,6 +208,11 @@ def game_by_name(n):
 # funktioniert Anlegen auch bei gestopptem LXC). Games ohne Eintrag/Flag laufen
 # unveraendert single-world (voll rueckwaertskompatibel).
 WORLDS_FILE = BASE + "/worlds.json"
+STAENDE_DIR = os.environ.get("STAENDE_DIR", "/var/lib/spiel-staende")
+UPDATE_TOOL = os.environ.get("UPDATE_TOOL", "/usr/local/sbin/spiel-aktualisieren")
+STAND_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+# Ein Programmtausch kopiert das ganze Installationsverzeichnis (Zomboid ~7 GB).
+STAND_TAUSCH_TIMEOUT_S = 1800
 WORLD_ID_RE = re.compile(r"^[a-z0-9-]{3,24}$")
 MAX_WORLDS_PER_GAME = 6
 # Letzter Notnagel, wenn ein Spiel kein "default_world" traegt. Er stimmt fuer die Spiele,
@@ -327,8 +288,60 @@ def _welt_meta(name):
     for x in (load_worlds().get(name) or {}).get("worlds", []):
         if x.get("id"):
             out[x["id"]] = {"label": x.get("label") or x["id"],
-                            "created": x.get("created"), "created_by": x.get("created_by")}
+                            "created": x.get("created"), "created_by": x.get("created_by"),
+                            "stand": x.get("stand")}
     return out
+
+
+def welt_staende(name):
+    """{welt_id: stand} der festgelegten Welten eines Spiels."""
+    return {x["id"]: x["stand"] for x in (load_worlds().get(name) or {}).get("worlds", [])
+            if x.get("id") and x.get("stand")}
+
+
+def cmd_welt_stand(name, wid, stand, wer=None):
+    """Welt auf einen aufgehobenen Programmstand festlegen ('leitstand' hebt es auf).
+    Gilt ab dem naechsten Start. Rueckgabe ok|unknown|kein-stand|invalid."""
+    if not game_multi_world(name):
+        audit("[welt-stand] '%s' ist kein Multi-Welten-Game" % name); return "unknown"
+    active, ids = world_info(name)
+    if wid not in ids:
+        audit("[welt-stand:%s] unbekannte Welt '%s' (bekannt: %s)" % (name, wid, ids)); return "unknown"
+    if stand != "leitstand":
+        if not STAND_RE.match(stand or "") or not os.path.isfile(
+                os.path.join(STAENDE_DIR, name, stand, "meta.json")):
+            audit("[welt-stand:%s] ABGELEHNT: Stand '%s' liegt nicht vor (spiel-aktualisieren %s "
+                  "--staende)" % (name, stand, name)); return "kein-stand"
+    w = load_worlds()
+    entry = w.setdefault(name, {})
+    if not entry.get("worlds"):
+        entry["worlds"] = [{"id": x, "label": x.capitalize()} for x in ids]
+        entry.setdefault("active", active)
+    for x in entry["worlds"]:
+        if x.get("id") == wid:
+            if stand == "leitstand":
+                x.pop("stand", None)
+            else:
+                x["stand"] = stand
+    save_worlds(w)
+    audit("[welt-stand:%s] Welt '%s' %s%s (gilt ab dem naechsten Start)" % (
+        name, wid, "folgt dem Leitstand" if stand == "leitstand" else "festgelegt auf " + stand,
+        (" von %s" % wer) if wer else ""))
+    return "ok"
+
+
+def cmd_welt_aktiv(name, wid):
+    """Aktive Welt setzen, ohne zu starten. Nur bei schlafendem Spiel: ein Wechsel unter
+    einem laufenden Server wuerde erst beim naechsten Start wirken und bis dahin luegen."""
+    g = game_by_name(name)
+    active, ids = world_info(name)
+    if not g or wid not in ids:
+        audit("[welt-aktiv:%s] unbekannte Welt '%s'" % (name, wid)); return "unknown"
+    if game_active(g):
+        audit("[welt-aktiv:%s] ABGELEHNT: laeuft gerade mit '%s'" % (name, active)); return "rejected"
+    set_active_world(name, wid)
+    audit("[welt-aktiv:%s] aktive Welt '%s' (startet nicht)" % (name, wid))
+    return "ok"
 
 
 def welt_label(name, wid):
@@ -440,50 +453,14 @@ def cmd_create_world(name, wid, label=None, wer=None, owner=False):
 # Service-Autostarts): behebt zugleich, dass der alte Nightly-Hook gestoppte
 # LXCs uebersprang und die Tars seit dem LXC-Shutdown-Umbau einfroren.
 GS_DIR = "/var/backups/game-saves"
-# Alt-Layout bis 2026-10-04: ein Topf "manual/" fuer alles, Praefixe prerestore-/deleted-,
-# 5 je Welt. Wird von _toepfe_einsortieren() aufgeloest und nur noch gelesen.
 MANUAL_DIR = GS_DIR + "/manual"
 
-# Sicherungs-Toepfe (Vorgabe 2026-10-04). Jeder Topf rotiert fuer sich, keiner
-# kann einen anderen verdraengen. Das ist der Kern: ein Admin darf Sicherungen anlegen,
-# aber er darf mit ihnen nie die Tagesstaende hinausschieben, die garantieren, dass jede
-# Welt mindestens 60 Tage zurueckholbar ist.
-#   taeglich        der Nachtlauf, als Hardlink auf das feste Nightly-Archiv, NUR wenn
-#                   sich die Welt seit dem letzten Tagesstand geaendert hat. 60 Staende
-#                   decken damit mindestens 60 Tage, bei ruhenden Welten viel mehr.
-#   manuell         Admin-Sicherungen, hoechstens ADMIN_SICHERUNGEN_JE_TAG je Welt.
-#   vor-einspielen  automatische Sicherung vor jedem Zurueckspielen und jedem Update.
-#   geloescht       Abschiedsstand einer geloeschten Welt, GELOESCHT_TAGE lang.
-# Loeschen einzelner Dateien darf nur der Owner (--owner), in jedem Topf.
 TOEPFE = {"taeglich": 60, "manuell": 30, "vor-einspielen": 30, "geloescht": None}
 GELOESCHT_TAGE = 30
 ADMIN_SICHERUNGEN_JE_TAG = 3
 NEUE_WELTEN_JE_TAG = 1
 
-# ── Auslieferung: was gesichert wird, ist nicht das, was ausgeliefert werden darf ──
-# Der Nachtlauf sichert vollstaendig, und dazu gehoert die Server-Konfiguration -- ohne sie
-# geht eine Welt im Ernstfall nicht wieder in Betrieb. Dieselbe Datei wird aber auf der
-# Clan-Seite zum Herunterladen angeboten, und zwar an jedes freigeschaltete Mitglied:
-# game-dashboard `GET /api/worlds/<key>/download` haengt an `require_verified`, nicht an
-# `require_admin`. Gemessen am 2026-10-17 standen damit in SIEBEN der neun ausgelieferten
-# Archive Zugangsdaten im Klartext -- das ueber alle Spiele gemeinsame Beitritts-Passwort
-# (Terraria dreimal, DayZ, Factorio, Zomboid, Avorion) und dazu die RCON-/Admin-Passwoerter
-# von Zomboid (24 Zeichen), Avorion (32) und DayZ (14).
-# Seit dem 2026-10-17 sind Sichern und Ausliefern deshalb zwei Schritte. Hier wird das
-# Archiv umgepackt und werden die in der Registry benannten Werte GELEERT -- die Dateien
-# bleiben drin, denn die Sandbox- und Welt-Einstellungen daneben sind genau das, was ein
-# Mitglied zum lokalen Weiterspielen braucht.
-# Die Gegenprobe ist der eigentliche Schutz, nicht die Ersetzung: ein Scrubber, der das
-# Format verfehlt, aendert nichts und meldet trotzdem Erfolg. Darum wird das Ergebnis danach
-# noch einmal ganz durchgelesen, und zwar nach dem WERT und ueber ALLE Dateien -- auch die,
-# die keine Regel nennt, denn dasselbe Passwort steht hier mehrfach.
 AUSLIEFER_STAND = BASE + "/ausliefern.json"
-# ⚠️⚠️ Jedes Muster endet auf '(\r?)$', und das ist kein Zierrat: GSits data.yml traegt
-# WINDOWS-Zeilenenden. Ohne das \r matcht '$' (mit re.MULTILINE vor dem \n) die Zeile
-# nicht, weil davor noch ein \r steht -- der Scrubber laesst die Datei dann unangetastet
-# und meldet nichts. Gefunden am 2026-10-17 nicht beim Lesen, sondern weil die
-# 'greift in keiner Datei'-Meldung anschlug; genau dafuer ist sie da. Das \r gehoert in
-# den SCHWEIF, nicht in den Wert, damit die Zeile ihre Zeilenenden behaelt.
 _GEHEIM_FORMATE = {
     # KEY=wert, Wert bis Zeilenende (Zomboid, Avorion, Terraria)
     "ini":    r'^(?P<kopf>[ \t]*%s[ \t]*=)(?P<wert>[^\r\n]*)(?P<schweif>\r?)$',
@@ -501,7 +478,6 @@ _GEHEIM_FORMATE = {
 # Kuerzere Werte werden geleert, aber nicht gegengeprobt: eine Zeichenfolge aus drei Zeichen
 # kommt in 100 MiB Weltdaten zufaellig vor, und ein Waechter mit Fehlalarmen wird abgeschaltet.
 GEHEIM_MIN_LEN = 6
-# Exit-Codes zusaetzlich zu 0/1/4/5: 6 = Tageslimit erreicht, 7 = nur der Owner darf das.
 RC_LIMIT, RC_NUR_OWNER = 6, 7
 WER_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,40}$")
 MC_SAVE = {"parent": "/opt/mc/data", "items": ["world", "world_nether", "world_the_end"]}
@@ -943,9 +919,6 @@ def cmd_snapshot_all():
     _toepfe_einsortieren()
     _geloescht_aufraeumen()
     stand = []
-    # Eindeutig machen: auf gamehost steht minecraft selbst in der Registry, die Liste
-    # enthielt es dann zweimal und jedes Nightly archivierte die Welt doppelt (gemessen
-    # 2026-10-04: erste und letzte Zeile jedes Laufs).
     for name in dict.fromkeys(["minecraft"] + game_names()):
         if not _save_spec(name):
             continue
@@ -1021,19 +994,6 @@ def _geheimnis_leeren(text, regel):
         text, n = muster.subn(ersetze, text)
         if not n:
             ohne_treffer.append(s)
-        # Entquoten, bevor der Wert in die Gegenprobe geht: beim yaml-Format faengt
-        # das Muster den Wert MITSAMT seiner Anfuehrungszeichen (YAML haelt ihn mal
-        # nackt, mal in einfachen, mal in doppelten). Wuerde '"abc"' gesucht, faende die
-        # Gegenprobe denselben Wert in einer Datei, die ihn nackt schreibt, NICHT -- und
-        # genau dieser Fall, dasselbe Geheimnis in zwei Schreibweisen, ist ihr Zweck.
-        # Nebenbei faellt damit YAMLs leerer String weg, statt als zweizeichiger Wert
-        # mitzulaufen.
-        # Platzhalter kommen NICHT in die Gegenprobe. Gemessen am 2026-10-17 am
-        # echten Minecraft-Archiv: JobSystems config.yml traegt als Vorgabe das Wort
-        # 'password', und danach zu suchen ergab 18 Treffer -- in jeder Datei, die das
-        # Wort irgendwo enthaelt. Das Archiv wurde deshalb zurueckgehalten, obwohl es
-        # sauber war. Ein Vorgabewert ist kein Geheimnis; sein Verbleib muss nicht
-        # geprueft werden, und er macht die Gegenprobe blind, wenn sie darin untergeht.
         werte.update(w for w in (_entquoten(x) for x in gefunden)
                      if w.strip() and w.strip().lower() not in _PLATZHALTER)
     return text, werte, ohne_treffer
@@ -1047,13 +1007,6 @@ def _archiv_bereinigen(quelle, ziel, regeln):
     eine 120-MiB-Weltdatei wird durchgestreamt."""
     import io, tarfile          # wie _tar_signatur: der 60-s-Tick soll sie nicht laden
     werte, meldungen, behandelt = set(), [], 0
-    # Treffer werden je REGEL+SCHLUESSEL gesammelt, nicht je Datei -- und das ist
-    # keine Feinheit, sondern der Unterschied zwischen einem Signal und Rauschen. Eine
-    # breite Regel wie 'plugins/*/config.yml' laeuft ueber dreissig Dateien, und die
-    # meisten haben den gesuchten Schluessel schlicht nicht. Je Datei gemeldet ergab das
-    # am 2026-10-17 im echten Minecraft-Archiv **165** Meldungen "Schluessel ohne
-    # Treffer", womit die Metrik nichts mehr sagte. Verdaechtig ist ein Schluessel, der
-    # in KEINER der erfassten Dateien greift: dann stimmt sein Name oder das Format.
     getroffen = {}
     for i, r in enumerate(regeln):
         for s in (r.get("schluessel") or []):
@@ -1263,9 +1216,6 @@ def cmd_ausliefern():
         os.replace(tmp, AUSLIEFER_STAND)
     except OSError as e:
         audit("[ausliefern] Stand nicht geschrieben (%s)" % e)
-    # root:root und a+rX wie bisher: der Dashboard-Container haengt das Verzeichnis
-    # read-only ein und braucht nur Leserechte. Bis 2026-10-04 gehoerten die Archive
-    # einem oeffentlich erreichbaren Spielnutzer.
     run("chown -R root:root %s" % shlex.quote(basis), timeout=120)
     run("chmod -R a+rX %s" % shlex.quote(basis), timeout=120)
     fehler = _auslieferung_metrik_schreiben(bericht)
@@ -1275,24 +1225,6 @@ def cmd_ausliefern():
     return fehler
 
 
-# ── Deckungspruefung der Auslieferung: die GEGENRICHTUNG zum Scrubber ──────────
-# Die Gegenprobe in cmd_ausliefern sucht nach WERTEN, und zwar nach denen, die sie
-# selbst entfernt hat. Steht ein Zugangsdatum unter einem Schluessel, den keine Regel
-# nennt -- weil ein Spiel-Update eine neue Datei mitbringt, weil jemand DiscordToken
-# ausfuellt, weil ein Mod eine eigene Konfiguration anlegt --, dann kennt sie den Wert
-# nicht und findet ihn nicht. Das ist ihre Grenze, kein Fehler.
-# Deshalb hier dieselbe Umkehrung wie bei cmd_pruefen_welten: nicht "greift meine Regel",
-# sondern "bleibt in einem AUSGELIEFERTEN Archiv ein Schluessel uebrig, dessen NAME nach
-# Zugangsdatum klingt und dessen Wert nicht harmlos ist".
-# Zwei Teile, und die Trennung ist nicht Kosmetik, sondern das Ergebnis der ersten
-# echten Laeufe am 2026-10-17 (beides Fehlalarme des eigenen Pruefers):
-#   - 'rcon' darf NICHT quer durch ein Wort treffen: 'MultiplieRConfig' enthaelt 'rCon',
-#     und Zomboids SandboxVars melden sich damit als Zugangsdatum. Deshalb steht es
-#     case-SENSITIV in den drei Schreibweisen, die real vorkommen.
-#   - 'auth' darf nicht 'Author' treffen; 'token' dagegen muss mitten im Wort greifen,
-#     sonst entgeht 'BotToken' (camelCase ist hier die Regel, nicht die Ausnahme).
-# ⚠️ Zwei Muster und nicht eines mit Alternation: re.IGNORECASE gilt fuer den ganzen
-# Ausdruck und haette den case-sensitiven Teil wieder aufgehoben.
 _VERDACHT_RE = re.compile(
     r"passwor?d|passwd|secret|token|apikey|api[_-]?key|credential|auth(?!or)",
     re.IGNORECASE)
@@ -1309,11 +1241,6 @@ def _ist_verdaechtig(schluessel):
 _HARMLOS_RE = re.compile(r"^\s*$|^\s*(true|false|yes|no|on|off|-?\d+(\.\d+)?"
                          r"|127\.0\.0\.1|localhost|0\.0\.0\.0|[{}\[\]()]|null|~)\s*$",
                          re.IGNORECASE)
-# Platzhalter, mit denen ein Plugin ausgeliefert wird. Sie zu melden ist Dauerrauschen:
-# ein Vorgabewert ist kein Geheimnis, und ein Waechter, der bei jedem Lauf dasselbe
-# meldet, wird nach einer Woche nicht mehr gelesen. Gemessen am 2026-10-17 am echten
-# Minecraft-Archiv: von 18 Meldungen waren 4 echt -- sechs kamen von YAML-Leerstrings,
-# vier von Platzhaltern wie 'password' und 'BOTTOKEN', zwei von Meldungstexten.
 _PLATZHALTER = {"password", "passwort", "changeme", "change_me", "bottoken", "token",
                 "none", "null", "root", "admin", "user", "secret", "minecraft",
                 "your_token_here", "xxx", "test", "beispiel", "example"}
@@ -1358,23 +1285,6 @@ def _verdaechtige_zeilen(text):
         schluessel, rest = mz.group(1), mz.group(2)
         if not _ist_verdaechtig(schluessel):
             continue
-        # '#' gehoert in die Kommentar-Abtrennung, sonst wird die BESCHREIBUNG als Wert
-        # gelesen. Avorions mitgeliefertes 'server.ini - readme.txt' schreibt
-        # 'rconPassword=    # The RCON interface password of the server. ...' -- vier
-        # Fehlalarme beim ersten echten Lauf am 2026-10-17, alle mit leerem Wert.
-        # EINFACHE Anfuehrungszeichen zaehlen genauso wie doppelte. Ohne sie wurde
-        # YAMLs leerer String ('') als zweizeichiger Wert gelesen -- sechs der achtzehn
-        # Meldungen des ersten Minecraft-Laufs kamen allein daher, und alle sechs
-        # standen unter einem Schluessel, der wirklich 'password' heisst. Ein
-        # Fehlalarm an genau der Stelle, an der ein echter Fund stehen koennte, ist der
-        # teuerste: man gewoehnt sich an ihn.
-        # ⚠️ KEINE Verankerung am Zeilenende. Die erste Fassung verlangte, dass nach dem
-        # schliessenden Anfuehrungszeichen nur noch ein Trennzeichen kommt -- und
-        # scheiterte damit an genau der Zeile, die der Scrubber eben erzeugt hatte:
-        # 'password = "";              // Beitritts-Passwort'. Der Wert wurde dann per
-        # Fallback als '""' gelesen, also zwei Zeichen statt leer, und DayZ meldete
-        # seine beiden FRISCH BEREINIGTEN Zeilen als Fund. Ein Pruefer, der das Ergebnis
-        # der eigenen Bereinigung anzeigt, ist schlimmer als keiner.
         q = re.match(r'^([\x27"])(.*?)\1', rest)
         wert = q.group(2) if q else re.split(r'[ \t]*(?://|;|,|#)', rest)[0]
         if _HARMLOS_RE.match(wert) or _wert_ist_text(wert) \
@@ -1725,9 +1635,6 @@ def cmd_restore(st, name, relfile, laufend=False):
     elif not game_multi_world(name):
         cmd_snapshot(name, topf="vor-einspielen")
     parent = spec["parent"]
-    # chown auf den Eigentuemer des parent-Verzeichnisses normalisiert die
-    # Ownership unabhaengig davon, in welchem Namespace das Tar entstand
-    # (pct exec = Container-UIDs, pct mount = host-shifted UIDs).
     fix = 'chown -R "$(stat -c %u:%g .)" .'
     inner = "cd %s || exit 1; tar xzf - && %s" % (parent, fix)
     if not game_is_lxc(ctx):
@@ -1881,12 +1788,6 @@ def audit_status(st, slot, key, msg):
         msg += "  [unveraendert seit %d min]" % int(age / 60)
     st["log_last"][slot] = {"key": key, "ts": time.time()}
     audit(msg)
-# Felder frueherer Versionen, die niemand mehr liest. 'want_mc' war besonders irrefuehrend:
-# es stand dauerhaft auf true, waehrend MC laengst nur noch per Reservation laeuft - wer den
-# Status las, sah 'MC soll laufen', obwohl der Node bewusst idle war.
-# game_idle_since/game_unused_since/game_was_used waren die Einzahl-Uhren aus der Zeit, in der
-# genau EIN Spiel laufen durfte. Seit dem Mehr-Spiel-Umbau (2026-08-22) fuehrt st["games"] je
-# Spiel seine eigenen, die alten Schluessel wandern in der Migration mit und verschwinden dann.
 _DEAD_STATE_KEYS = ("want_mc", "autooff_tried", "dayz_was_used", "dayz_idle_since",
                     "game_idle_since", "game_unused_since", "game_was_used")
 
@@ -2495,17 +2396,22 @@ def game_start(g, world=None):
             # Registry, aber ein ungeprueftes Feld darf hier nie durchrutschen.
             audit("[start:%s] ABGELEHNT: ungueltige Welt-ID '%s'" % (g["name"], w))
             return False
+        # Stand je Welt: ist irgendeine Welt dieses Spiels festgelegt, stellt das Werkzeug
+        # VOR dem Welt-Skript das passende Programm ein (festgelegter Stand oder Leitstand).
+        # Gerufen wird es auch, solange eine LEITSTAND-Datei liegt: nach dem Aufheben der
+        # letzten Festlegung steht sonst deren alter Stand fuer immer auf der Platte. Ob
+        # getauscht werden muss, entscheidet das Werkzeug. Ohne beides bleibt alles wie vorher.
+        # Scheitert der Tausch, startet der Server nicht: eine alte Welt, die einmal mit dem
+        # neuen Programm gespeichert wurde, laedt der alte Stand oft nicht mehr.
+        if welt_staende(g["name"]) or os.path.isfile(
+                os.path.join(STAENDE_DIR, g["name"], "LEITSTAND")):
+            if not act("Game '%s': Programmstand fuer Welt '%s' einstellen" % (g["name"], w),
+                       "%s %s --programm-fuer-welt %s" % (shlex.quote(UPDATE_TOOL), g["name"], w),
+                       timeout=STAND_TAUSCH_TIMEOUT_S):
+                audit("[start:%s] ABGEBROCHEN: Programmstand fuer Welt '%s' liess sich nicht "
+                      "einstellen. Der Server bleibt aus." % (g["name"], w))
+                return False
         ws = g.get("world_script") or "/usr/local/bin/ensure-world.sh"
-        # Der Rueckgabewert zaehlt. Bis 2026-10-11 lief dieser Aufruf ungeprueft durch,
-        # und das ist der schlimmste Fehlerfall dieser Mechanik: schlaegt das Vorbereiten
-        # fehl, bleibt die ZULETZT aktive Welt eingestellt (Terrarias serverconfig.txt,
-        # Valheims world.env, Factorios Save-Pfad). Der Server startet dann sauber, meldet
-        # nichts und die Spieler bauen in der falschen Welt. Lieber gar nicht starten:
-        # ein Spiel, das nicht hochkommt, faellt jedem sofort auf, eine stillschweigend
-        # vertauschte Welt erst, wenn Arbeit darin steckt.
-        # Die Zeit, die das Vorbereiten bekommen darf, haengt am Spiel: Valheim setzt nur
-        # eine Umgebungsvariable (Millisekunden), Factorio ERZEUGT eine fehlende Welt und
-        # laedt dafuer sein ganzes Mod-Set (gemessen in Minuten, nicht Sekunden).
         if not act("Game '%s': Welt '%s' vorbereiten (%s)" % (g["name"], w, os.path.basename(ws)),
                    _in(g, "%s %s" % (ws, w)),
                    timeout=int(g.get("world_script_timeout_s") or 90)):
@@ -2546,11 +2452,6 @@ def game_stop(g):
                 audit("[warn] Game '%s': Platzhalter '%s' laeuft NICHT -- das Spiel ist jetzt "
                       "weder wach noch weckbar. Metrik spiel_weckbar meldet das." % (g["name"], gs))
     elif ok and game_is_lxc(g):
-        # Kein Port-teilender Greeter: nach welt-sicherndem Dienst-Stop (ok) den LXC ganz
-        # herunterfahren -> Node wird echt idle (sonst bleibt ein leerer Container laufend
-        # zurueck, wie am 13.08. bei zomboid 208 beobachtet). Wake startet den Container
-        # ohnehin per 'pct start' neu (game_start). Games MIT Greeter (Terraria) bleiben
-        # oben, weil der Greeter den laufenden Container braucht.
         _shutdown_lxc(g["ctid"], g["name"])
     return ok
 
@@ -3056,15 +2957,12 @@ def tick(st, confirm_evict, confirm_hard):
         ec = mc_exit_code()
     avail = free_mb()
 
-    # Lab-Sitzungsuhr pflegen
     if lab_active and not st.get("lab_since"):
         st["lab_since"] = time.time(); st["lab_idle_since"] = None
         audit("[lab] Win-Lab %s erkannt -> Sitzung laeuft (Idle-Auto-Off nach %ds ohne Sitzung, wenn unreserviert)" % (lab, CFG["lab_idle_timeout_s"]))
     if not lab_active and st.get("lab_since"):
         st["lab_since"] = None; st["lab_idle_since"] = None; audit("[lab] Win-Lab beendet -> Sitzungsuhr aus")
 
-    # Lab Idle-Auto-Off (nur graceful, nie hart; reserviertes Lab geschuetzt): faehrt runter, wenn
-    # KEINE aktive Sitzung mehr fuer lab_idle_timeout_s besteht (nicht mehr fix seit Start).
     if lab_active and res != "lab":
         if lab_session_active():
             if st.get("lab_idle_since"): audit("[lab] wieder aktive Sitzung -> Idle-Timer zurueckgesetzt")
@@ -3083,10 +2981,6 @@ def tick(st, confirm_evict, confirm_hard):
                     audit("[auto-off] graceful gescheitert (kein Guest-Agent / leere Shell) -> Lab bleibt; Retry in %ds, manuell: --evict-lab" % CFG["lab_idle_timeout_s"])
                     st["lab_idle_since"] = time.time()   # Backoff: nicht jeden Tick erneut versuchen
 
-    # Effektiv gewuenschter MC-Zustand: MC ist eine on-demand-Rolle wie jedes Game und laeuft
-    # NUR, wenn ausdruecklich reserviert (reservation=='minecraft'). Sonst weicht es -> Node idle,
-    # wenn niemand spielt. Das Wecken/Verdraengen macht cmd_wake_mc; hier nur der Soll-Zustand.
-    # (Frueher: 'kein Lab -> immer-online' -> entfernt 2026-08-07, alle Games gleichrangig.)
     if mc_wanted:
         eff, reason = True, "minecraft reserviert -> MC on-demand aktiv"
     else:
@@ -3159,11 +3053,6 @@ def tick(st, confirm_evict, confirm_hard):
                 else:
                     new = "IDLE"; audit("[precheck] avail %dMB < %dMB -> MC-Start aufgeschoben" % (avail, CFG["min_free_mb_for_mc"]))
 
-    # ---- On-Demand-Games: jedes reservierte Spiel mit EIGENEN Uhren ----
-    # Bis 2026-08-22 durfte genau eines laufen (reservation als String), alles andere raeumte
-    # dieser Block ab. Auf dem Spiele-VPS laufen mehrere nebeneinander; die Bremse ist
-    # min_free_mb je Spiel, nicht die Exklusivitaet. Die Zweiglogik darin ist unveraendert,
-    # sie liest ihre Uhren nur aus dem Spiel-Eintrag statt aus dem gemeinsamen State.
     res_game_players = {}
     for g in GAMES:
         gn = g["name"]
@@ -3473,12 +3362,6 @@ def _evict_for_ram(st, g, avail):
             audit("[start-game:%s] '%s' ist reserviert -> weicht nicht" % (g["name"], n))
             continue
         if int(other.get("idle_timeout_s", 0)) == 0:
-            # idle_timeout_s=0 heisst "immer-online", kein Auto-Off, also auch keine
-            # Verdraengung (der Auto-Off-Zweig respektierte das seit jeher, der
-            # Verdraengungspfad nicht: am 2026-08-22 opferte er prompt DayZ, weil gerade
-            # niemand darauf spielte). Seit dem 2026-08-23 nutzt KEIN Spiel mehr diese
-            # Markierung: DayZ hat einen Platzhalter bekommen und ist on-demand. Der
-            # Mechanismus bleibt fuer den Fall, dass wieder eines dauerhaft laufen soll.
             audit("[start-game:%s] '%s' ist als immer-online markiert -> weicht nicht" % (g["name"], n))
             continue
         slot = game_slot(st, n) or {}
@@ -3566,8 +3449,6 @@ def cmd_start_game(st, name, world=None):
                     audit("[start-game:%s] WARN: Lab graceful nicht weg (kein Guest-Agent) -> ggf. --evict-lab; Start evtl. RAM-eng" % name)
                 st["lab_since"] = None; st["lab_idle_since"] = None
             if not DRY: time.sleep(2)
-            # Der gemessene Wert hinkt dem Stopp hinterher (der Prozess muss erst enden), deshalb
-            # gilt der guenstigere von gemessen und rechnerisch-nach-Verdraengung.
             gemessen = free_mb()
             avail = max(avail, gemessen) if gemessen >= 0 else avail
             if not DRY and avail < g.get("min_free_mb", 4000):
@@ -3578,7 +3459,12 @@ def cmd_start_game(st, name, world=None):
         set_active_world(name, world)
     reserve_game(st, name, world=world)
     st["games"][name]["since"] = time.time()   # Start-Fenster fuer die RAM-Buchhaltung
-    game_start(g, world=world)
+    if game_start(g, world=world) is False and not DRY:
+        if not game_geschuetzt(st, name):   # ein Admin-Schutz bleibt stehen
+            release_game(st, name)
+        audit("[start-game:%s] FEHLGESCHLAGEN: der Server liess sich nicht starten (Grund in "
+              "den Zeilen davor). Reservierung aufgehoben." % name)
+        return "failed"
     if int(g.get("idle_timeout_s", 0)) > 0:
         nachsatz = "Kommt niemand, geht es nach %ds von selbst wieder aus." % g.get("unused_timeout_s", DEFAULT_UNUSED_TIMEOUT_S)
     else:
@@ -3606,18 +3492,25 @@ def cmd_restart_game(st, name, world=None):
         audit("[restart-game:minecraft] -> stop + start")
         cmd_sleep_mc(st)
         if not DRY: time.sleep(3)
-        cmd_wake_mc(st); return
+        return cmd_wake_mc(st)
     g = game_by_name(name)
     if not g:
-        audit("[restart-game] unbekanntes Game '%s' (bekannt: %s)" % (name, game_names())); return
+        audit("[restart-game] unbekanntes Game '%s' (bekannt: %s)" % (name, game_names())); return "unknown"
     if world is not None:
         _, ids = world_info(name)
         if world not in ids:
-            audit("[restart-game:%s] unbekannte Welt '%s' (bekannt: %s)" % (name, world, ids)); return
+            audit("[restart-game:%s] ABGELEHNT: unbekannte Welt '%s' (bekannt: %s)" % (name, world, ids))
+            return "bad-world"
+    w = game_in_wartung(st, name)
+    if w:
+        # Vor dem Stopp pruefen: sonst faehrt der Server herunter, und erst der Start lehnt
+        # ab. Die Spieler waeren draussen, ohne dass etwas neu startet.
+        audit("[restart-game:%s] ABGELEHNT: Wartung laeuft. %s. Nichts gestoppt." % (name, wartung_text(w)))
+        return "wartung"
     audit("[restart-game:%s] -> stop + start%s" % (name, (" (Welt '%s')" % world) if world else ""))
     if game_active(g): game_stop(g)
     if not DRY: time.sleep(3)
-    cmd_start_game(st, name, world=world)
+    return cmd_start_game(st, name, world=world)
 
 def cmd_adopt(st):
     """Alles, was gerade laeuft, in die Reservierung uebernehmen, ohne einen einzigen Start
@@ -3704,11 +3597,6 @@ def main():
     if "--pruefen-welten" in sys.argv:
         i = sys.argv.index("--pruefen-welten")
         nm = sys.argv[i+1] if i+1 < len(sys.argv) and not sys.argv[i+1].startswith("-") else None
-        # audit() schreibt seine Zeilen nach stdout. Hier ist stdout aber das Ergebnis,
-        # und ein JSON mit Protokollzeilen davor ist fuer jeden Leser kaputt (gemessen:
-        # 'Extra data: line 1 column 5'). Fuer die Dauer dieses Befehls gehen die Zeilen
-        # deshalb nach stderr, wo ein Mensch sie sieht und ein Skript sie uebergeht. Die
-        # audit.log-Zeile schreibt audit() ohnehin unabhaengig davon.
         def _nach_stderr(msg):
             line = now() + " | " + msg
             try:
@@ -3778,7 +3666,7 @@ def main():
                   "--status", "--test-precheck", "--create-world", "--rename-world",
                   "--snapshot", "--snapshot-all", "--ausliefern", "--restore",
                   "--delete-snapshot", "--delete-world",
-                  "--toepfe-einsortieren"}
+                  "--toepfe-einsortieren", "--welt-stand", "--welt-aktiv"}
     is_command = any(a in _CMD_FLAGS for a in sys.argv)
     if is_command:
         deadline = time.time() + 45
@@ -3806,7 +3694,7 @@ def main():
     if "--release" in sys.argv:     st["reservation"]="none"; save_state(st); audit("[cmd] reservation=none (Lab wieder auto-off-faehig)"); return
     if "--reset" in sys.argv:       st.update(mode="IDLE", restart_count=0); save_state(st); audit("[cmd] FAILED-Reset -> IDLE"); return
     # --start-mc/--stop-mc = MC als on-demand-Rolle wecken/schlafen (Aliase zu --wake/--sleep minecraft;
-    # so treiben wake-bridge /mc/start|/mc/stop + Herb /minecraft den neuen on-demand-MC unveraendert an).
+    # so treiben wake-bridge /mc/start|/mc/stop + der Discord-Befehl /minecraft den neuen on-demand-MC unveraendert an).
     if "--start-mc" in sys.argv:    r=cmd_wake_mc(st); save_state(st); sys.exit(0 if r in START_ERFOLG else 3)
     if "--stop-mc" in sys.argv:     cmd_sleep_mc(st); save_state(st); return
     if "--start-lab" in sys.argv:   cmd_start_lab(st, "--reserve" in sys.argv); save_state(st); return
@@ -3864,9 +3752,6 @@ def main():
     wlabel = None
     for i, a in enumerate(sys.argv):
         if a == "--world-label" and i+1 < len(sys.argv): wlabel = sys.argv[i+1]
-    # Wer hat es ausgeloest (Dashboard-Nutzer, cli:<name>, system:<werkzeug>) und darf er
-    # alles? --owner kommt von der Bridge nur mit dem Owner-Token; wer auf dem Wirt selbst
-    # als root arbeitet, setzt es von Hand.
     wer, ist_owner, topf = None, "--owner" in sys.argv, "manuell"
     for i, a in enumerate(sys.argv):
         if a == "--wer" and i+1 < len(sys.argv) and WER_RE.match(sys.argv[i+1]): wer = sys.argv[i+1]
@@ -3882,6 +3767,16 @@ def main():
                 print("DRY-RUN: --rename-world braucht --live"); sys.exit(1)
             r = cmd_rename_world(sys.argv[i+1], sys.argv[i+2], sys.argv[i+3])
             sys.exit(0 if r == "ok" else 3)
+        if a == "--welt-stand" and i+3 < len(sys.argv):
+            # --welt-stand <spiel> <welt> <stand|leitstand>
+            if DRY:
+                print("DRY-RUN: --welt-stand braucht --live"); sys.exit(1)
+            r = cmd_welt_stand(sys.argv[i+1], sys.argv[i+2], sys.argv[i+3], wer=wer)
+            sys.exit(0 if r == "ok" else 3)
+        if a == "--welt-aktiv" and i+2 < len(sys.argv):
+            if DRY:
+                print("DRY-RUN: --welt-aktiv braucht --live"); sys.exit(1)
+            sys.exit(0 if cmd_welt_aktiv(sys.argv[i+1], sys.argv[i+2]) == "ok" else 3)
         if a == "--create-world" and i+2 < len(sys.argv):
             r = cmd_create_world(sys.argv[i+1], sys.argv[i+2], wlabel, wer=wer or "cli", owner=ist_owner)
             sys.exit(0 if r == "created" else (RC_LIMIT if r == "limit" else 3))
@@ -3889,7 +3784,9 @@ def main():
             r = cmd_start_game(st, sys.argv[i+1], world=world); save_state(st)
             sys.exit(0 if r in START_ERFOLG else 3)
         if a in ("--stop-game", "--sleep") and i+1 < len(sys.argv): cmd_stop_game(st, sys.argv[i+1]); save_state(st); return
-        if a in ("--restart-game", "--restart") and i+1 < len(sys.argv): cmd_restart_game(st, sys.argv[i+1], world=world); save_state(st); return
+        if a in ("--restart-game", "--restart") and i+1 < len(sys.argv):
+            r = cmd_restart_game(st, sys.argv[i+1], world=world); save_state(st)
+            sys.exit(0 if r in START_ERFOLG else 3)
         if a == "--reserve-game" and i+1 < len(sys.argv):
             nm = sys.argv[i+1]
             if mc_sonderrolle(nm):
@@ -3900,8 +3797,6 @@ def main():
                 save_state(st); audit("[cmd] %s reserviert (Start beim naechsten Tick)" % nm)
             else: audit("[cmd] unbekanntes Game '%s' (bekannt: %s)" % (nm, game_names()))
             return
-    # Snapshot-/Restore-/Loesch-Kommandos (Dashboard-/Owner-Pfad via wake-bridge bzw.
-    # Nightly-Hook). Exit-Codes: 0 ok, 1 Fehler, 4 Spiel laeuft/geschuetzt, 5 unbekannt.
     _snap_cmds = ("--snapshot", "--snapshot-all", "--ausliefern", "--restore",
                   "--delete-snapshot", "--delete-world")
     if any(a in _snap_cmds for a in sys.argv):

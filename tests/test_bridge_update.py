@@ -20,13 +20,12 @@ if "--list-games" in sys.argv:
 print("ARGS " + " ".join(sys.argv[1:]))
 '''
 
-# tg: automatisch, installiert jetzt "2" (gemessen war "1", aktuell "2": Update gelaufen).
-# tm: kein automatischer Weg. tl: automatisch, Lauf dauert, fuer den Doppelklick.
 WERKZEUG = r'''#!/usr/bin/env python3
 import json, sys, time
 if "--json" in sys.argv:
     print(json.dumps([
-        {"name": "tg", "weg": "steam", "automatisch": True, "installiert": "2", "hinweis": ""},
+        {"name": "tg", "weg": "steam", "automatisch": True, "installiert": "2", "hinweis": "",
+         "staende": [{"stand": "1"}]},
         {"name": "tm", "weg": "manuell", "automatisch": False, "installiert": None,
          "hinweis": "von Hand"},
         {"name": "tl", "weg": "steam", "automatisch": True, "installiert": "5", "hinweis": ""}]))
@@ -77,8 +76,9 @@ class BridgeUpdate(unittest.TestCase):
     def tearDownClass(cls):
         cls.proc.terminate(); cls.proc.wait(5)
 
-    def post(self, pfad, token, wer=None):
-        req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, pfad), method="POST", data=b"{}")
+    def post(self, pfad, token, wer=None, body=None):
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, pfad), method="POST",
+                                     data=json.dumps(body or {}).encode())
         req.add_header("Authorization", "Bearer " + token)
         if wer: req.add_header("X-Wer", wer)
         try:
@@ -139,6 +139,38 @@ class BridgeUpdate(unittest.TestCase):
         self.assertEqual(u["tm"]["installiert"], "26.2-134")
         self.assertIs(u["tm"]["hinterher"], True)
 
+
+
+class BridgeProgrammstaende(BridgeUpdate):
+    """Zurueck, Halt loesen, Welt festlegen und hochziehen: nur der Owner, nur Gueltiges."""
+
+    def test_zurueck_nur_der_owner(self):
+        code, _ = self.post("/zurueck/tg", "admintok", body={"stand": "1"})
+        self.assertEqual(code, 403)
+
+    def test_zurueck_auf_vorhandenen_stand_laeuft_im_hintergrund(self):
+        code, _ = self.post("/zurueck/tg", "ownertok", wer="sami", body={"stand": "1"})
+        self.assertEqual(code, 202)
+        lauf = self.warte_auf_ende("tg")
+        self.assertIn("lauf tg --zurueck 1 --live", " ".join(lauf["log"]))
+
+    def test_zurueck_auf_unbekannten_stand_409(self):
+        code, a = self.post("/zurueck/tg", "ownertok", body={"stand": "9"})
+        self.assertEqual(code, 409)
+
+    def test_stand_mit_pfad_400(self):
+        code, _ = self.post("/zurueck/tg", "ownertok", body={"stand": "../etc"})
+        self.assertEqual(code, 400)
+
+    def test_welt_stand_geht_an_den_arbiter(self):
+        code, a = self.post("/welt-stand/tg", "ownertok", wer="sami",
+                            body={"world": "alt-welt", "stand": "1"})
+        self.assertEqual(code, 200)
+        self.assertIn("--welt-stand tg alt-welt 1 --wer sami", " ".join(a["log"]))
+
+    def test_welt_hochziehen_ungueltige_welt_400(self):
+        code, _ = self.post("/welt-hochziehen/tg", "ownertok", body={"world": "; rm"})
+        self.assertEqual(code, 400)
 
 if __name__ == "__main__":
     unittest.main()

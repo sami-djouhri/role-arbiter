@@ -52,10 +52,6 @@ $SSH "chmod +x /opt/game-arbiter/arbiter-tests.sh && python3 -m py_compile /opt/
 $SSH "cat > /opt/game-arbiter/spiel-aktualisieren.py" < "$HERE/arbiter/spiel-aktualisieren.py"
 $SSH "chmod +x /opt/game-arbiter/spiel-aktualisieren.py && ln -sf /opt/game-arbiter/spiel-aktualisieren.py /usr/local/sbin/spiel-aktualisieren && python3 -m py_compile /opt/game-arbiter/spiel-aktualisieren.py && echo '  spiel-aktualisieren ok'"
 
-# Die Registry ist das einzige Stueck, das am Host bewusst abweichen darf: wer ein Spiel
-# hinzufuegt oder abzieht, tut das oft direkt dort. Sie blind zu ueberschreiben hat am
-# 21.08. schon einmal einen neueren Live-Stand gekostet -- deshalb hier ein Vergleich
-# statt eines stillen 'cat >'.
 echo "== 1a. Registry ($(basename "$REGISTRY")) =="
 if $SSH "test -f /opt/game-arbiter/games.json" 2>/dev/null; then
   if $SSH "cat /opt/game-arbiter/games.json" < /dev/null | diff -q - "$REGISTRY" >/dev/null 2>&1; then
@@ -83,8 +79,6 @@ $SSH "test -s /opt/game-arbiter/wake.token || { openssl rand -hex 32 > /opt/game
 $SSH "systemctl daemon-reload && systemctl enable wake-bridge.service >/dev/null 2>&1 && systemctl restart wake-bridge.service && echo '  wake-bridge.service enabled + (re)started'"
 
 echo "== 1c. Arbiter-Tick (Timer alle 60s: Idle-Stop + Selbstheilung) =="
-# Lagen bis 2026-08-20 nur live auf .18 und in keinem Rezept: dadurch war der
-# Timer, der das gesamte Auto-Off traegt, bei einem Node-Neuaufbau verloren.
 $SSH "cat > /etc/systemd/system/game-arbiter.service" < "$HERE/arbiter/game-arbiter.service"
 $SSH "cat > /etc/systemd/system/game-arbiter.timer"   < "$HERE/arbiter/game-arbiter.timer"
 $SSH "systemctl daemon-reload"
@@ -96,11 +90,6 @@ fi
 
 if [ "$ZIEL" = "gamehost" ]; then
   echo "== 1e. Nachtkette (Welt-Sicherung + Auslieferung + die zwei Deckungspruefungen) =="
-  # Lag bis 2026-10-17 in KEINEM Rezept und nur auf dem Wirt -- also genau das Stueck,
-  # das die naechtliche Welt-Sicherung traegt, samt seiner ganzen Begruendungsgeschichte
-  # in den Kommentaren. Bei einem Neuaufbau von gamehost waere es weg gewesen, und nichts
-  # waere rot: der Alarm SpieleSicherungStehtStill greift erst zwei Tage spaeter.
-  # Dieselbe Familie wie die Datapacks, die am 16.10. nur auf dem Wirt lagen.
   $SSH "cat > /usr/local/sbin/welten-schnappschuss.sh" < "$HERE/arbiter/welten-schnappschuss.sh"
   $SSH "chmod 755 /usr/local/sbin/welten-schnappschuss.sh && bash -n /usr/local/sbin/welten-schnappschuss.sh && echo '  welten-schnappschuss.sh ok'"
   for u in welten-schnappschuss.service welten-schnappschuss.timer \
@@ -145,15 +134,6 @@ if [ "$ZIEL" = "gamehost" ]; then
   exit 0
 fi
 
-# ── Minecraft: nur dort ausrollen, wo es die Rolle GIBT ────────────────────────
-# Der Host sagt in seiner arbiter.json selbst, welche Rollen er haelt. Bis zum
-# 2026-09-11 fragte dieses Skript nicht danach und rollte den Minecraft-Teil
-# bedingungslos aus. Auf .18 steht dort seit dem Umzug `minecraft: false`, LXC 203
-# ist geloescht. Ein Lauf haette also erst den Wecker wieder scharf gestellt und
-# waere dann in Abschnitt 2 an `pct exec 203` gescheitert. Genau dieser Wecker lief
-# danach 19 Tage leer weiter und verbrauchte dabei 77 Stunden CPU, ohne dass etwas
-# rot war: `Active: running`, alle 5 s ein vergeblicher `pct exec` in einen Container,
-# den es nicht mehr gibt.
 MC_ROLLE=$($SSH "python3 -c \"
 import json
 try:
@@ -192,11 +172,6 @@ $SSH "systemctl daemon-reload && systemctl enable mc-wake-on-join.service >/dev/
 
 echo "== 2. Proxyschicht + Paper-Compose (in LXC 203 unter /opt/mc) =="
 CTID=203
-# AKTIV seit 2026-08-10 ist Weg B: Velocity 4 (haelt den Connect-Tunnel) + NanoLimbo (Warteraum,
-# haelt den Spieler verbunden waehrend das Paper-Backend bootet) vor dem Backend.
-# ACHTUNG: Dieses Skript rollte bis 2026-08-20 noch docker-compose.gate.yml (Gate Lite) aus und
-# haette damit die laufende Proxyschicht ueberschrieben - also den oeffentlichen Zugang gekappt.
-# Wer hier etwas aendert: die AKTIVE Variante ist docker-compose.velocity.yml.
 $SSH "pct exec $CTID -- mkdir -p /opt/mc/data /opt/mc/velocity /opt/mc/nanolimbo"
 # RCON-pw erhalten oder neu erzeugen, dann in die compose injizieren (Platzhalter -> echt)
 $SSH "pct exec $CTID -- bash -c '
