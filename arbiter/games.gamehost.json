@@ -124,7 +124,7 @@
       },
       "update": {
         "kind": "manuell",
-        "hinweis": "tModLoader kommt nicht ueber SteamCMD (kein appmanifest) und hat keine Versions-API. Sein Stand haengt an der Mod-Liste und wird beim Mod-Pflegen mitgezogen: /home/terraria/manage-tModLoaderServer.sh, danach mods-snapshot.sh. Zuletzt von Hand gemacht am 2026-10-02 (pre-tml-update-20261002 daneben, davor 2026-09-01). Die MODS dagegen haben einen Weg: 'spiel-aktualisieren terraria --mods --live'.",
+        "hinweis": "tModLoader kommt nicht ueber SteamCMD und wird deshalb von Hand gehoben: README terraria-server, Abschnitt 'tModLoader aktualisieren' (game-arbiter.timer anhalten, Wartung fuer alle drei Instanzen, Probestart je Instanz). Ob er hinterherliegt, meldet seit 2026-12-04 der game-version-watcher (GitHub releases/latest gegen server/.ver); Welt-Sicherungen der Handlaeufe liegen als ~terraria/pre-tml-update-<datum>. Die MODS dagegen haben einen Weg: 'spiel-aktualisieren terraria --mods --live'.",
         "mods": {
           "kind": "workshop",
           "appid": 1281930,
