@@ -338,6 +338,80 @@ class ModWeg(unittest.TestCase):
                         "der geaenderte Mod-Stand muss in der Ausgabe stehen")
 
 
+class ModWegMitInstanzen(unittest.TestCase):
+    """Die .tmod liegen im geteilten Workshop-Cache. Bis 2026-12-09 prueften Spieler,
+    Wartung und Stopp nur terraria (7777); wildwuchs und calamity bekamen die neuen Mods
+    unter laufendem Server und starteten danach ohne Probestart."""
+
+    def setUp(self):
+        reg = json.loads(json.dumps(REGISTRY_MODS))
+        reg["games"][0]["update"]["mods"]["teilen"] = ["terraria-wildwuchs", "terraria-calamity"]
+        reg["games"] += [
+            {"name": "terraria-wildwuchs", "service": "terraria-wildwuchs",
+             "update": {"kind": "manuell"}},
+            {"name": "terraria-calamity", "service": "terraria-calamity",
+             "update": {"kind": "manuell"}},
+        ]
+        self.tmp = tempfile.mkdtemp()
+        self.m = load(self.tmp, reg)
+        self.a = Attrappe(self.m)
+        self.m.update_workshop_mods = lambda mods, trocken: (
+            self.a.schritte.append(("plan:" if trocken else "") + "workshop"), (True, "ok"))[1]
+        self.m.mod_stand = lambda mods: {"2619954303": 1700000000}
+        # Je Instanz eigener Zustand: wildwuchs laeuft, calamity schlaeft.
+        self.laeuft = {"terraria": False, "terraria-wildwuchs": True, "terraria-calamity": False}
+        self.spieler = {}
+
+        def arbiter(*args, live=False):
+            self.a.schritte.append(" ".join(args) + (" --live" if live else ""))
+            if args[0] == "--wake":
+                self.laeuft[args[1]] = True
+            if args[0] == "--sleep":
+                self.laeuft[args[1]] = False
+            return 0, ""
+
+        def zustand(name):
+            an = self.laeuft.get(name, False)
+            return {"game": name, "service_active": an, "reachable": an,
+                    "players": self.spieler.get(name, 0)}
+
+        self.m.arbiter, self.m.zustand = arbiter, zustand
+        self.m.time.sleep = lambda s: None
+
+    def test_spieler_auf_einer_mit_instanz_bricht_ab(self):
+        self.spieler["terraria-calamity"] = 2
+        self.assertEqual(self.m.aktualisieren("terraria", live=True, mods=True), 4)
+        self.assertEqual(self.a.schritte, [], "nichts anfassen, solange dort jemand spielt")
+
+    def test_mit_instanzen_bekommen_dieselben_schutzschritte(self):
+        rc = self.m.aktualisieren("terraria", live=True, mods=True)
+        s = self.a.schritte
+        self.assertEqual(rc, 0)
+        laden = s.index("workshop")
+        for n in ("terraria-wildwuchs", "terraria-calamity"):
+            an = [i for i, x in enumerate(s) if x.startswith("--wartung-an %s " % n)]
+            self.assertTrue(an and an[0] < laden, "Wartung %s vor dem Laden" % n)
+            self.assertIn("--wartung-aus %s" % n, s)
+            self.assertLess(s.index("--snapshot %s --topf vor-einspielen --wer system:update --live" % n), laden)
+        # Nur die laufende Mit-Instanz wird heruntergefahren, und vor dem Laden.
+        self.assertLess(s.index("--sleep terraria-wildwuchs --live"), laden)
+        self.assertNotIn("--sleep terraria-calamity --live", s[:laden])
+        # calamity schlief vorher und schlaeft nach ihrem Probestart wieder.
+        self.assertEqual(s[-1], "--sleep terraria-calamity --live")
+        # Probestart je Instanz, nach dem Loesen der Wartung.
+        for n in ("terraria-wildwuchs", "terraria-calamity"):
+            self.assertLess(s.index("--wartung-aus %s" % n), s.index("--wake %s --live" % n))
+        # Ausgangszustand: wildwuchs lief und laeuft wieder.
+        self.assertTrue(self.laeuft["terraria-wildwuchs"])
+
+    def test_trockenlauf_nennt_die_mit_instanzen(self):
+        zeilen = []
+        self.m.sagen = lambda *t: zeilen.append(" ".join(str(x) for x in t))
+        self.m.aktualisieren("terraria", live=False, mods=True)
+        self.assertTrue(any("terraria-wildwuchs" in z for z in zeilen))
+        self.assertFalse([x for x in self.a.schritte if not x.startswith("plan:")])
+
+
 class StandLesen(unittest.TestCase):
     """stand_lesen liest dieselbe Quelle wie der Waechter auf host. Liest es daneben,
     meldet das Werkzeug 'Stand unveraendert' fuer ein Update, das gelaufen ist."""

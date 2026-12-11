@@ -107,7 +107,7 @@ if [ "$ZIEL" = "gamehost" ]; then
             systemctl is-enabled \$t.timer >/dev/null 2>&1 && echo \"  \$t.timer war scharf, bleibt es\" || echo \"  \$t.timer NICHT scharf (--timer, wenn gewollt)\"; done"
   fi
 
-  echo "== 1f. Spielstand-Verlauf (15-min-Staende, lokales restic-Repo, seit 2026-11-11) =="
+  echo "== 1f. Spielstand-Verlauf (Stand je Autosave, Timer 5 min, lokales restic-Repo, seit 2026-11-11) =="
   # Das Repo (/var/backups/spielstand-verlauf) und sein Passwort (/etc/spielstand-verlauf)
   # legt der erste Lauf mit --live selbst an. Die Registry-Bloecke 'verlauf' schalten ein
   # Spiel ein; ohne sie tut das Werkzeug nichts.
@@ -125,6 +125,18 @@ if [ "$ZIEL" = "gamehost" ]; then
     $SSH "for t in spielstand-verlauf spielstand-verlauf-pflege spielstand-verlauf-probe; do \
             systemctl is-enabled \$t.timer >/dev/null 2>&1 && echo \"  \$t.timer war scharf, bleibt es\" || echo \"  \$t.timer NICHT scharf (--timer, wenn gewollt)\"; done"
   fi
+
+  echo "== 1g. Rollback per Chat (!reset, seit 2026-12-08) =="
+  # Berechtigte (Namen + SteamIDs) liegen NUR auf dem Wirt in /etc/spielstand-verlauf/chat-reset.json,
+  # Vorlage arbiter/chat-reset.beispiel.json. Ohne die Datei laeuft der Dienst, ignoriert aber alles.
+  $SSH "cat > /opt/game-arbiter/spielstand-chat-reset.py" < "$HERE/arbiter/spielstand-chat-reset.py"
+  $SSH "chmod 755 /opt/game-arbiter/spielstand-chat-reset.py && python3 -m py_compile /opt/game-arbiter/spielstand-chat-reset.py && echo '  spielstand-chat-reset ok'"
+  $SSH "cat > /etc/systemd/system/spielstand-chat-reset.service" < "$HERE/arbiter/spielstand-chat-reset.service"
+  $SSH "systemctl daemon-reload && systemctl enable spielstand-chat-reset.service >/dev/null 2>&1; \
+        if pgrep -f '[s]pielstand-verlauf.*--zurueckspielen' >/dev/null; then \
+          echo '  WARNUNG: ein Rollback laeuft, spielstand-chat-reset.service NICHT neu gestartet (spaeter: systemctl restart spielstand-chat-reset)'; \
+        else systemctl restart spielstand-chat-reset.service && echo '  spielstand-chat-reset.service laeuft'; fi"
+  $SSH "test -f /etc/spielstand-verlauf/chat-reset.json && echo '  Berechtigte vorhanden' || echo '  WARNUNG: /etc/spielstand-verlauf/chat-reset.json fehlt, niemand darf !reset (Vorlage arbiter/chat-reset.beispiel.json)'"
 
   echo
   echo "== fertig ($ZIEL). Bevor der Timer scharf geht: =="
@@ -172,6 +184,13 @@ $SSH "systemctl daemon-reload && systemctl enable mc-wake-on-join.service >/dev/
 
 echo "== 2. Proxyschicht + Paper-Compose (in LXC 203 unter /opt/mc) =="
 CTID=203
+# LXC 203 gibt es nicht mehr (Minecraft laeuft seit dem Umzug auf gamehost, Rezept
+# docker/minecraft-server/gamehost). Ohne den Gast endet das Skript hier.
+if ! $SSH "pct status $CTID" >/dev/null 2>&1; then
+  echo "  LXC $CTID existiert nicht, Minecraft-Teil uebersprungen"
+  echo "== fertig ($ZIEL, ohne Minecraft) =="
+  exit 0
+fi
 $SSH "pct exec $CTID -- mkdir -p /opt/mc/data /opt/mc/velocity /opt/mc/nanolimbo"
 # RCON-pw erhalten oder neu erzeugen, dann in die compose injizieren (Platzhalter -> echt)
 $SSH "pct exec $CTID -- bash -c '

@@ -807,6 +807,22 @@ def aktualisieren(name, live, probestart=True, mods=False):
               % (name, z["players"]))
         return 4
     lief_vorher = bool(z.get("service_active"))
+    mit = []
+    if mods:
+        for n in m.get("teilen") or []:
+            gn = spiel(n)
+            if not gn:
+                sagen("%s: Mit-Instanz '%s' fehlt in der Registry -> nichts angefasst" % (name, n))
+                return 1
+            zn = zustand(n)
+            if zn.get("error"):
+                sagen("%s: Zustand von %s nicht lesbar (%s) -> abgebrochen" % (name, n, zn["error"]))
+                return 1
+            if (zn.get("players") or 0) > 0:
+                sagen("%s: auf %s spielen gerade %d Person(en), sie teilt die Mods. Nichts "
+                      "angefasst, spaeter erneut versuchen." % (name, n, zn["players"]))
+                return 4
+            mit.append((n, gn, bool(zn.get("service_active"))))
     vorher = mod_stand(m) if mods else stand_lesen(g)
     abgeloest = vorher
     if not mods:
@@ -821,6 +837,8 @@ def aktualisieren(name, live, probestart=True, mods=False):
         ("%d Workshop-Mod(s) installiert" % len(vorher)) if mods else ("Stand %s" % (vorher or "unbekannt")),
         "laeuft" if lief_vorher else "schlaeft",
         "" if live else "  [TROCKENLAUF, --live fehlt]"))
+    for n, _gn, lief in mit:
+        sagen("   teilt die Mods: %s, Server %s" % (n, "laeuft" if lief else "schlaeft"))
 
     if not live:
         sagen("   wuerde: Wartung setzen, %sSnapshot anlegen, %s einspielen, "
@@ -837,6 +855,7 @@ def aktualisieren(name, live, probestart=True, mods=False):
         return 0
 
     wartung_gesetzt = False
+    mit_wartung = []
     try:
         rc, out = arbiter("--wartung-an", name, "--grund",
                           "%s laeuft (spiel-aktualisieren)" % ("Mod-Update" if mods else "Update"))
@@ -845,11 +864,25 @@ def aktualisieren(name, live, probestart=True, mods=False):
             return 1
         wartung_gesetzt = True
         sagen("   Wartung gesetzt: Weckversuche werden ab jetzt abgelehnt")
+        for n, _gn, _lief in mit:
+            rc, out = arbiter("--wartung-an", n, "--grund",
+                              "Mod-Update von %s laeuft (spiel-aktualisieren)" % name)
+            if rc != 0:
+                sagen("%s: Wartung fuer %s liess sich nicht setzen -> abgebrochen (%s)"
+                      % (name, n, out[-200:]))
+                return 1
+            mit_wartung.append(n)
+            sagen("   Wartung gesetzt: %s" % n)
 
         if lief_vorher:
             sagen("   Server herunterfahren (Welt speichern, Platzhalter uebernimmt)")
             arbiter("--sleep", name, live=True)
             time.sleep(5)
+        for n, _gn, lief in mit:
+            if lief:
+                sagen("   %s herunterfahren (teilt die Mods)" % n)
+                arbiter("--sleep", n, live=True)
+                time.sleep(5)
 
         sagen("   Welt-Schnappschuss anlegen")
         # Topf vor-einspielen, nicht manuell: das ist eine Sicherung vor einer Aenderung,
@@ -862,6 +895,12 @@ def aktualisieren(name, live, probestart=True, mods=False):
             # ein frisches Netz darunter.
             sagen("   WARNUNG: Snapshot meldet rc=%d. Naechtlicher Stand und restic bleiben, "
                   "ein FRISCHER Rueckweg fehlt aber. (%s)" % (rc, out.strip()[-200:]))
+        for n, _gn, _lief in mit:
+            rc_n, out_n = arbiter("--snapshot", n, *_probewelt_arg(n), "--topf", "vor-einspielen",
+                                  "--wer", "system:update", live=True)
+            if rc_n != 0:
+                sagen("   WARNUNG: Snapshot %s meldet rc=%d, ein frischer Rueckweg fehlt dort. (%s)"
+                      % (n, rc_n, out_n.strip()[-200:]))
 
         if not mods:
             # Rueckweg fuer das Programm. Anders als beim Schnappschuss IST das ein Abbruch:
@@ -918,15 +957,26 @@ def aktualisieren(name, live, probestart=True, mods=False):
         if wartung_gesetzt:
             arbiter("--wartung-aus", name)
             sagen("   Wartung geloest")
+        for n in mit_wartung:
+            arbiter("--wartung-aus", n)
+            sagen("   Wartung geloest: %s" % n)
         try:
             fcntl.flock(sperre, fcntl.LOCK_UN)
         except Exception:
             pass
 
     if not probestart:
+        for n, _gn, lief in mit:
+            if lief:
+                sagen("   %s wieder starten (Ausgangszustand)" % n)
+                arbiter("--wake", n, live=True)
         sagen("%s: fertig (Probestart uebersprungen)" % name)
         return 0
-    return probe_starten(name, g, lief_vorher)
+    rc = probe_starten(name, g, lief_vorher)
+    # Jede Mit-Instanz startet mit dem neuen Mod-Stand so geprueft wie die erste.
+    for n, gn, lief in mit:
+        rc = max(rc, probe_starten(n, gn, lief))
+    return rc
 
 
 def probe_starten(name, g, lief_vorher, welt=None):

@@ -265,12 +265,108 @@ t("Reihenfolge: Wartung an, Topf-Sicherung, Wartung aus",
 t("Topf-Sicherung im Topf vor-einspielen",
   any(c[0] == "--snapshot" and "vor-einspielen" in c for c in CLI))
 nach = v.staende("terraria-calamity")
-t("Verlauf-Sicherheitsstand art=vor-rollback angelegt",
-  len(nach) == n_vorher + 1 and nach[-1]["art"] == "vor-rollback", [s["art"] for s in nach])
+t("Verlauf-Sicherheitsstand art=vor-rollback und Stand art=nach-rollback angelegt",
+  len(nach) == n_vorher + 2 and [s["art"] for s in nach[-2:]] == ["vor-rollback", "nach-rollback"],
+  [s["art"] for s in nach])
+t("beide tragen auf= und aufzeit= des Ziels",
+  all(s["auf"] == ziel["voll"][:8] and s["aufzeit"] and abs(int(s["aufzeit"]) - v._epoch(ziel["zeit"])) < 2
+      for s in nach[-2:]), [(s["auf"], s["aufzeit"]) for s in nach[-2:]])
+t("Merker nach Erfolg weg", not os.path.exists(v._merker("terraria-calamity")))
 t("gestoppter Server bleibt ohne --starten aus", "--wake" not in reihen, reihen)
 v.cmd_lauf()
 t("folgender Lauf legt keinen Doppel-Stand des Eingespielten an",
-  len(v.staende("terraria-calamity")) == n_vorher + 1)
+  len(v.staende("terraria-calamity")) == n_vorher + 2)
+
+print("8d. --nur-charaktere: Inventare aus dem Stand, die Welt bleibt stehen")
+CLI.clear()
+ZUSTAND.update(unit="inactive", spieler=0)
+welt_schreiben(b"G"); charakter_schreiben(inhalt=b"Y")
+n_vorher = len(v.staende("terraria-calamity"))
+rc = v.cmd_zurueckspielen("terraria-calamity", ziel["id"], nur_charaktere=True)
+t("rc=0", rc == 0, rc)
+t("Charakter auf dem Stand von damals", lies("SSC/76561190000000001/Ray.plr") == b"P" * 32)
+t("Welt NICHT angefasst ('G' bleibt)", b"G" * 100 in lies("Worlds/Calamity.wld"))
+t("Sicherheitsstaende trotzdem beide (Topf + vor-rollback), dazu nach-rollback",
+  any(c[0] == "--snapshot" for c in CLI) and len(v.staende("terraria-calamity")) == n_vorher + 2)
+gemisch = v.staende("terraria-calamity")[-1]
+welt_schreiben(b"H"); charakter_schreiben(inhalt=b"X")
+rc = v.cmd_zurueckspielen("terraria-calamity", gemisch["id"])
+t("nach-rollback stellt das Gemisch wieder her (Welt G, Charakter P)",
+  rc == 0 and b"G" * 100 in lies("Worlds/Calamity.wld") and lies("SSC/76561190000000001/Ray.plr") == b"P" * 32,
+  (rc, gemisch["art"]))
+t("Wartung an und wieder aus", [c[0] for c in CLI][0] == "--wartung-an" and "--wartung-aus" in [c[0] for c in CLI])
+SPIEL["verlauf"].pop("charaktere")
+rc = v.cmd_zurueckspielen("terraria-calamity", ziel["id"], nur_charaktere=True)
+t("ohne serverseitige Charaktere -> rc=5", rc == 5, rc)
+SPIEL["verlauf"]["charaktere"] = "SSC"
+welt_schreiben(b"B")
+
+print("8e. Bereitlegen scheitert in der Mitte: nichts ersetzt, keine Reste, kein nach-rollback")
+CLI.clear()
+welt_schreiben(b"K"); charakter_schreiben(inhalt=b"K")
+n_vorher = len(v.staende("terraria-calamity"))
+_copy = v.shutil.copy2
+zaehler = {"n": 0}
+def copy_platte_voll(a, b, *x, **k):
+    if str(b).endswith(".verlauf-tmp"):
+        zaehler["n"] += 1
+    if zaehler["n"] == 3:
+        raise OSError(28, "No space left on device")
+    return _copy(a, b, *x, **k)
+v.shutil.copy2 = copy_platte_voll
+try:
+    rc = v.cmd_zurueckspielen("terraria-calamity", ziel["id"])
+finally:
+    v.shutil.copy2 = _copy
+reste = [f for _d, _u, fs in os.walk(PARENT) for f in fs if f.endswith(".verlauf-tmp")]
+t("rc=1", rc == 1, rc)
+t("Welt und Charakter unveraendert ('K')",
+  b"K" * 100 in lies("Worlds/Calamity.wld") and lies("SSC/76561190000000001/Ray.plr") == b"K" * 32)
+t("keine .verlauf-tmp-Reste", reste == [], reste)
+t("nur vor-rollback, kein nach-rollback", [s["art"] for s in v.staende("terraria-calamity")[n_vorher:]] == ["vor-rollback"])
+t("Wartung wieder aus, Merker weg", CLI[-1][0] == "--wartung-aus" and not os.path.exists(v._merker("terraria-calamity")), CLI[-1])
+
+print("8g. Platte voll schon beim Sicherheitsstand: sauberer Abbruch statt Ausnahme")
+CLI.clear()
+n_vorher = len(v.staende("terraria-calamity"))
+def copy_immer_voll(a, b, *x, **k):
+    raise OSError(28, "No space left on device")
+v.shutil.copy2 = copy_immer_voll
+try:
+    rc = v.cmd_zurueckspielen("terraria-calamity", ziel["id"])
+    rc_lauf_stand = v.stand_anlegen(SPIEL, "calamity", "kalt")
+finally:
+    v.shutil.copy2 = _copy
+t("Rollback rc=1, nichts eingespielt ('K')", rc == 1 and b"K" * 100 in lies("Worlds/Calamity.wld"), rc)
+t("stand_anlegen liefert None statt Ausnahme", rc_lauf_stand is None, rc_lauf_stand)
+t("kein neuer Stand, Wartung aus, Merker weg",
+  len(v.staende("terraria-calamity")) == n_vorher and CLI[-1][0] == "--wartung-aus"
+  and not os.path.exists(v._merker("terraria-calamity")))
+
+print("8f. Selbstheilung: Rollback-Prozess starb (Merker, Reste, Wartung an, Server war an)")
+CLI.clear()
+ZUSTAND.update(unit="inactive", spieler=0)
+v._merker_schreiben("terraria-calamity", {"pid": 999999, "start": time.time() - 600, "welt": "calamity",
+                                           "lief": True, "starten": True, "stand": ziel["id"]})
+rest = os.path.join(PARENT, "Worlds", "Calamity.wld.verlauf-tmp")
+open(rest, "wb").write(b"halb")
+geheilt = v._rollback_heilen()
+reihen = [c[0] for c in CLI]
+t("geheilt gemeldet", geheilt == ["terraria-calamity"], geheilt)
+t("Rest entfernt, Welt unberuehrt", not os.path.exists(rest) and b"K" * 100 in lies("Worlds/Calamity.wld"))
+t("Wartung aus, dann Neustart", reihen == ["--wartung-aus", "--wake"] and ZUSTAND["unit"] == "active", reihen)
+t("Merker weg", not os.path.exists(v._merker("terraria-calamity")))
+CLI.clear()
+t("ohne Merker: nichts zu tun", v._rollback_heilen() == [] and CLI == [])
+v._merker_schreiben("terraria-calamity", {"lief": False, "stand": "x"})
+def cli_wartung_scheitert(*args, timeout=900):
+    CLI.append(args); return 1, "arbiter weg"
+v._arbiter_cli = cli_wartung_scheitert
+t("Wartung laesst sich nicht aufheben: Merker bleibt fuer den naechsten Lauf",
+  v._rollback_heilen() == [] and os.path.exists(v._merker("terraria-calamity")))
+v._arbiter_cli = cli_stub
+v._rollback_heilen()
+ZUSTAND.update(unit="inactive", spieler=0)
 
 print("8b. Rollback bei laufendem Server mit --laufend: ansagen, stoppen, wieder starten")
 CLI.clear()

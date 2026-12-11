@@ -133,6 +133,8 @@
           "install_dir": "/home/terraria",
           "liste": "/home/terraria/Mods/install.txt",
           "acf": "/home/terraria/steamapps/workshop/appworkshop_1281930.acf",
+          "teilen": ["terraria-wildwuchs", "terraria-calamity"],
+          "_teilen_note": "Instanzen mit demselben Workshop-Cache. Der Mod-Lauf prueft dort Spieler, setzt Wartung, faehrt sie herunter, sichert und startet jede probeweise (seit 2026-12-09; vorher nur Instanz 7777).",
           "_note": "tModLoader laedt seine Mods NICHT beim Serverstart nach, sondern nimmt den lokalen Workshop-Cache. Ohne diesen Weg altern sie still: gemessen am 2026-09-19 lag Recipe Browser 292 Tage zurueck. Geladen wird anonym (tModLoader ist frei), derselbe Aufruf, den manage-tModLoaderServer.sh benutzt. Project Zomboid braucht das NICHT: sein Server prueft die WorkshopItems bei jedem Start selbst, weshalb dort auch nichts zurueckliegt."
         }
       },
@@ -202,7 +204,7 @@
       },
       "update": {
         "kind": "manuell",
-        "hinweis": "tModLoader und Mods teilt diese Instanz mit terraria. Nach spiel-aktualisieren terraria --mods oder einem tModLoader-Update auch diese Instanz neu starten, sonst laeuft sie mit dem alten Mod-Stand und Clients mit neuem Stand werden abgewiesen."
+        "hinweis": "tModLoader und Mods teilt diese Instanz mit terraria. 'spiel-aktualisieren terraria --mods' nimmt sie seit 2026-12-09 mit (Spieler, Wartung, Stopp, Probestart). Nach einem tModLoader-Update von Hand auch diese Instanz neu starten, sonst laeuft sie mit dem alten Stand und Clients mit neuem Stand werden abgewiesen."
       },
       "ansage": {
         "art": "fifo",
@@ -278,7 +280,7 @@
       },
       "update": {
         "kind": "manuell",
-        "hinweis": "tModLoader und den Workshop-Cache teilt diese Instanz mit terraria. Nach 'spiel-aktualisieren terraria --mods' oder einem tModLoader-Update auch diese Instanz neu starten. Ihr Mod-SATZ ist aber eigenstaendig: er steht in calamity/Mods/enabled.json und wird von jenem Lauf NICHT angefasst. Wer hier einen Mod dazuschaltet, ergaenzt zuerst /home/terraria/Mods/install.txt (laedt ihn in den geteilten Cache) und dann diese enabled.json (aktiviert ihn nur hier)."
+        "hinweis": "tModLoader und den Workshop-Cache teilt diese Instanz mit terraria. 'spiel-aktualisieren terraria --mods' nimmt sie seit 2026-12-09 mit (Spieler, Wartung, Stopp, Probestart); nach einem tModLoader-Update von Hand auch diese Instanz neu starten. Ihr Mod-SATZ ist aber eigenstaendig: er steht in calamity/Mods/enabled.json und wird von jenem Lauf NICHT angefasst. Wer hier einen Mod dazuschaltet, ergaenzt zuerst /home/terraria/Mods/install.txt (laedt ihn in den geteilten Cache) und dann diese enabled.json (aktiviert ihn nur hier)."
       },
       "ansage": {
         "art": "fifo",

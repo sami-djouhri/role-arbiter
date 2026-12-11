@@ -1,10 +1,14 @@
 [Unit]
-Description=Spielstand-Verlauf alle 15 Minuten
+Description=Spielstand-Verlauf alle 5 Minuten (ein Stand je Welt-Autosave)
 
 [Timer]
-OnCalendar=*:0/15
-# Kein Persistent: ein verpasster Viertelstunden-Lauf wird nicht nachgeholt, der naechste
-# kommt ohnehin gleich.
+# Seit 2026-12-08 alle 5 min statt 15: der Lauf wartet auf den naechsten 10-min-Autosave und
+# haelt per LIVE_MIN_ABSTAND_S 10 min Abstand, so faellt auf jeden Autosave ein Stand mit Welt
+# UND SSC-Charakteren. Mit 15 min lag der juengste Stand bis zu 25 min zurueck (2026-12-07:
+# Inventare weg um 20:02, juengster Stand 19:39). Laeuft der Dienst noch (wartet auf den
+# Autosave), ueberspringt systemd den Tick; die Sperre im Skript faengt den Rest.
+OnCalendar=*:0/5
+# Kein Persistent: ein verpasster Lauf wird nicht nachgeholt, der naechste kommt ohnehin gleich.
 AccuracySec=30s
 
 [Install]

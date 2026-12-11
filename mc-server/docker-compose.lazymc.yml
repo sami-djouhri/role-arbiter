@@ -1,7 +1,3 @@
-# PHASE 1a, sleep/wake-Test mit lazymc-docker-proxy vor dem Paper-Backend.
-# lazymc lauscht auf 25565 (LAN), zeigt "online" waehrend Paper schlaeft, weckt es bei Join,
-# stoppt es nach Idle -> RAM frei. Test OHNE Connect (Connect/Gate = Phase 1b).
-# Rueckfall: docker-compose.yml (Connect-Plugin-Variante) in Gitea + /opt/mc/docker-compose.yml.bak
 networks:
   mc-net:
     driver: bridge

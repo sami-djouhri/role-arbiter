@@ -8,9 +8,14 @@ Eine Sitzung von 13:35 bis 14:49 lag damit bis zur naechsten Nacht nur in tModLo
 .bak und im Tageszip (gemessen 2026-11-11, Calamity). Dieses Werkzeug legt die Zeitachse
 dazwischen an, ohne den Nachtlauf, die Toepfe oder die Off-Site-Linien anzufassen:
 
-  alle 15 min bei Spielern  ein Stand direkt nach dem naechsten Autosave (art=live)
+  ein Stand je Autosave     bei Spielern direkt nach dem naechsten Welt-Autosave (art=live);
+                            der Timer prueft alle 5 min, LIVE_MIN_ABSTAND_S haelt 10 min Abstand,
+                            so faellt auf jeden 10-min-Autosave ein Stand (bis 2026-12-08: 15 min,
+                            und ein Rollback "auf vor 5 Minuten" fand nur einen 20 min alten Stand)
   nach Sitzungsende         ein Stand bei gestopptem Server (art=kalt, exakt konsistent)
   vor jedem Rollback        ein Stand des Ist-Zustands (art=vor-rollback, nie rotiert)
+  nach jedem Rollback       ein Stand des eingespielten Zustands (art=nach-rollback, seit
+                            2026-12-09; Ziel fuer "zurueck an den Anfang dieser Sitzung")
 
 Rotation (restic forget je Welt, relativ zum juengsten Stand der Welt, nicht zu "jetzt":
 eine ruhende Welt verliert so keine Staende):
@@ -44,14 +49,20 @@ dupliziert, was die Spieler seit dem Stand aus Truhen genommen haben. Das ist ei
 Eigenschaft von Terraria ohne SSC, keine dieses Werkzeugs, und `--zurueckspielen` sagt es.
 
 Aufrufe (ohne --live ist alles ein Trockenlauf, wie beim Arbiter):
-  spielstand-verlauf --lauf [--live]                   Timer, alle 15 min
+  spielstand-verlauf --lauf [--live]                   Timer, alle 5 min (Stand je Autosave)
   spielstand-verlauf --pflege [--live]                 Timer, taeglich: forget, prune, check
   spielstand-verlauf --probe [--live]                  Timer, woechentlich: Rueckspielprobe
   spielstand-verlauf --liste <spiel> [--welt <w>]      Staende als JSON
   spielstand-verlauf --zurueckspielen <spiel> <id> [--laufend] [--starten] [--live]
+                     [--nur-charaktere]   nur SSC/ aus dem Stand, die Welt bleibt (Inventare
+                                          zurueck, ohne den Weltfortschritt zu verlieren)
+
+Ein Rollback laeuft NUR ueber dieses Werkzeug, nie ueber tar aus dem Nacht-Topf
+(2026-12-07: ein Hand-Rollback holte die Welt von 19:59 und die Charaktere aus dem Nacht-Tar,
+obwohl hier ein Stand von 19:39 mit beiden Inventaren lag; --liste zuerst).
 """
 import fcntl, fnmatch, glob, hashlib, importlib.util, json, os, shutil, subprocess, sys
-import tempfile, time, zlib
+import signal, tempfile, time, zlib
 from datetime import datetime
 
 BASE = os.environ.get("ARBITER_BASE", "/opt/game-arbiter")
@@ -255,7 +266,8 @@ def staende(spiel=None, welt=None):
             continue
         erg.append({"id": s.get("short_id") or s["id"][:8], "voll": s["id"], "zeit": s["time"],
                     "spiel": tags.get("spiel"), "welt": tags.get("welt"),
-                    "art": tags.get("art"), "luecke": tags.get("luecke"),
+                    "art": tags.get("art"), "luecke": tags.get("luecke"), "auf": tags.get("auf"),
+                    "aufzeit": tags.get("aufzeit"),
                     "pfad": (s.get("paths") or [None])[0]})
     return sorted(erg, key=lambda x: x["zeit"])
 
@@ -371,7 +383,14 @@ def stand_anlegen(g, welt, art, luecke=None, zusatz=None):
     buehne = _buehne(spiel, welt)
     shutil.rmtree(buehne, ignore_errors=True)
     os.makedirs(buehne, mode=0o700)
-    _kopieren(g, welt, rels, buehne)
+    try:
+        _kopieren(g, welt, rels, buehne)
+    except OSError as e:
+        # Platte voll oder Datei weg: kein Stand, aber auch kein Absturz. Ein Rollback bricht
+        # dann ueber "Sicherheitsstand fehlt" sauber ab, statt mit einer Ausnahme.
+        shutil.rmtree(buehne, ignore_errors=True)
+        log("[%s/%s] FEHLER beim Kopieren auf die Buehne: %s" % (spiel, welt, e))
+        return None
     fehler = _pruefen(g, welt, buehne)
     if fehler:
         log("[%s/%s] ABGELEHNT, Pruefung: %s" % (spiel, welt, "; ".join(fehler)))
@@ -387,6 +406,14 @@ def stand_anlegen(g, welt, art, luecke=None, zusatz=None):
         json.dump(manifest, fh, indent=1, sort_keys=True)
     tags = ["spiel=%s" % spiel, "welt=%s" % welt, "art=%s" % art,
             "luecke=%s" % ("keine" if luecke is None else int(round(luecke)))]
+    # Der Ziel-Stand eines Rollbacks auch als Tag: nur so sieht --liste, welche Staende
+    # danach im verworfenen Zweig liegen (der Chat-Reset sprang sonst dorthin zurueck).
+    # aufzeit dazu: rotiert forget das Ziel spaeter weg, kennt --liste dessen Zeit nicht
+    # mehr, und der verworfene Zweig galt wieder als waehlbar.
+    if (zusatz or {}).get("vor_rollback_auf"):
+        tags.append("auf=%s" % zusatz["vor_rollback_auf"][:8])
+        if zusatz.get("vor_rollback_aufzeit"):
+            tags.append("aufzeit=%d" % int(zusatz["vor_rollback_aufzeit"]))
     targs = []
     for t in tags:
         targs += ["--tag", t]
@@ -403,7 +430,7 @@ def stand_anlegen(g, welt, art, luecke=None, zusatz=None):
         if d.get("message_type") == "summary":
             sid = (d.get("snapshot_id") or "")[:8]
             log("[%s/%s] Stand %s art=%s luecke=%s neu=%d Byte" % (
-                spiel, welt, sid, art, tags[-1].split("=")[1], d.get("data_added", 0)))
+                spiel, welt, sid, art, tags[3].split("=")[1], d.get("data_added", 0)))
     rc, _o, err = restic("forget", "--quiet", "--group-by", "paths", "--path", buehne, *BEHALTEN)
     if rc != 0:
         log("[%s/%s] WARNUNG: forget rc=%d %s" % (spiel, welt, rc, err.strip()[-200:]))
@@ -474,6 +501,7 @@ def auf_autosave_warten(kandidaten):
 
 
 def cmd_lauf():
+    _rollback_heilen()
     if not repo_bereit() and LIVE:
         metrik_lauf({}, False)
         return 1
@@ -726,7 +754,8 @@ def _modsatz_gleich(g, wurzel):
     return True
 
 
-def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=False):
+def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=False,
+                       nur_charaktere=False):
     """Rollback auf einen Verlauf-Stand. rc: 0 ok, 1 Fehler, 4 laeuft/Spieler, 5 unbekannt.
 
     Reihenfolge, und keine darf fehlen (Vorgabe 2026-11-11):
@@ -740,6 +769,8 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
       4. Stand zurueckholen, gegen Manifest und Weltformat pruefen, Mod-Satz vergleichen.
       5. Dateien einzeln ersetzen (temporaere Datei + rename). Charaktere, die es im Stand
          nicht gab, bleiben liegen: wer seither neu dazukam, verliert nichts.
+         Mit nur_charaktere kommen ausschliesslich die Dateien unter verlauf.charaktere
+         zurueck; Welt und Begleitdateien bleiben, wie sie sind (Inventar-Rollback).
       6. Wartung aus, und mit --starten oder wenn er vorher lief: Neustart ueber den Arbiter.
     """
     g = arb.game_by_name(spiel)
@@ -755,7 +786,11 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
         log("ABGELEHNT: Stand '%s' gehoert nicht zu '%s'" % (sid, spiel))
         return 5
     welt = stand["welt"]
-    if not charaktere_dir(g):
+    cdir = charaktere_dir(g)
+    if nur_charaktere and not cdir:
+        log("ABGELEHNT: '%s' hat keine serverseitigen Charaktere, --nur-charaktere geht ins Leere" % spiel)
+        return 5
+    if not cdir:
         log("HINWEIS: auf '%s' liegen die Charaktere bei den Spielern. Was seit dem Stand aus "
             "Truhen genommen wurde, haben sie danach doppelt." % spiel)
     if stand["art"] == "live":
@@ -766,20 +801,33 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
         if not laufend:
             log("ABGELEHNT: Server laeuft (%s Spieler). Erst stoppen oder --laufend" % n)
             return 4
+        # Ein Stand einer anderen Welt: der Neustart danach liefe in DIESER Welt und
+        # stellte die aktive Welt still um (cmd_restore verhindert das mit welt_vorher).
+        if arb.game_multi_world(spiel):
+            aktiv, _alle = arb.world_info(spiel)
+            if aktiv and aktiv != welt:
+                log("ABGELEHNT: Stand gehoert zur Welt '%s', aktiv ist '%s'. Erst stoppen." % (welt, aktiv))
+                return 4
     if not LIVE:
-        log("DRY: wuerde %s/%s auf %s (%s, %s) zuruecksetzen%s" % (
+        log("DRY: wuerde %s/%s auf %s (%s, %s) zuruecksetzen%s%s" % (
             spiel, welt, stand["id"], stand["art"], stand["zeit"][:19],
+            " (nur Charaktere, Welt bleibt)" if nur_charaktere else "",
             ", vorher ansagen und stoppen" if lief else ""))
         return 0
 
     arb.DRY = False
+    # Merkdatei fuer die Selbstheilung: stirbt dieser Prozess mitten im Rollback (SIGKILL,
+    # Absturz, Stromausfall), hebt der naechste --lauf Wartung und Reste auf (_rollback_heilen).
+    _merker_schreiben(spiel, {"pid": os.getpid(), "start": time.time(), "welt": welt,
+                              "lief": lief, "starten": starten, "stand": stand["id"]})
     # Wartung VOR dem Stoppen: sonst startet nach dem Stopp der Greeter, und ein Spieler,
     # der sofort neu verbindet, weckt den Server mitten ins Einspielen.
     rc, out = _arbiter_cli("--wartung-an", spiel, "--grund", "Rollback auf Verlauf-Stand %s" % sid)
     if rc != 0:
         log("ABGEBROCHEN: Wartung liess sich nicht setzen (%s)" % out[-200:])
+        _merker_weg(spiel)
         return 1
-    erfolg = False
+    erfolg, sid3 = False, None
     try:
         if lief:
             arb.ankuendigen(g, "Die Welt wird in %d Sekunden auf einen frueheren Stand zurueckgesetzt" % VORWARNUNG_S)
@@ -792,7 +840,8 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
                 return 1
         rc1, out1 = _arbiter_cli("--snapshot", spiel, *(["--world", welt] if arb.game_multi_world(spiel) else []),
                                  "--topf", "vor-einspielen", "--owner")
-        sid2 = stand_anlegen(g, welt, "vor-rollback", zusatz={"vor_rollback_auf": stand["voll"]})
+        sid2 = stand_anlegen(g, welt, "vor-rollback", zusatz={
+            "vor_rollback_auf": stand["voll"], "vor_rollback_aufzeit": _epoch(stand["zeit"])})
         if rc1 != 0 or not sid2:
             log("ABGEBROCHEN: Sicherheitsstand fehlt (Topf rc=%d, Verlauf=%s). Nichts eingespielt."
                 % (rc1, sid2))
@@ -811,25 +860,49 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
             parent = g["save"]["parent"]
             st = os.stat(parent)
             beiwerk = set(g["verlauf"].get("beiwerk") or [])
-            n = 0
-            for rel in man["dateien"]:
-                if rel in beiwerk:
-                    continue            # Mod-Listen sind Zustand des Wirts, nicht der Welt
-                ziel = os.path.join(parent, rel)
-                os.makedirs(os.path.dirname(ziel), exist_ok=True)
-                shutil.copy2(os.path.join(wurzel, rel), ziel + ".verlauf-tmp")
-                os.chown(ziel + ".verlauf-tmp", st.st_uid, st.st_gid)
+            rels = [rel for rel in man["dateien"]
+                    if rel not in beiwerk                  # Mod-Listen sind Zustand des Wirts
+                    and (not nur_charaktere or rel.startswith(cdir + "/"))]  # Welt bleibt
+            # Zwei Schritte: erst ALLE Dateien als .verlauf-tmp neben das Ziel legen, dann
+            # umbenennen. Scheitert das Kopieren (Platte voll, Lesefehler), ist noch nichts
+            # ersetzt und die Reste gehen weg. Vorher wurde Datei fuer Datei ersetzt, und ein
+            # Fehler in der Mitte hinterliess Welt und Charaktere aus zwei Staenden.
+            bereit = []
+            try:
+                for rel in rels:
+                    ziel = os.path.join(parent, rel)
+                    os.makedirs(os.path.dirname(ziel), exist_ok=True)
+                    shutil.copy2(os.path.join(wurzel, rel), ziel + ".verlauf-tmp")
+                    os.chown(ziel + ".verlauf-tmp", st.st_uid, st.st_gid)
+                    bereit.append(ziel)
+            except OSError as e:
+                for ziel in bereit:
+                    _weg(ziel + ".verlauf-tmp")
+                _weg(os.path.join(parent, rel) + ".verlauf-tmp")
+                log("ABGEBROCHEN, nichts eingespielt: Bereitlegen scheiterte bei %s (%s)" % (rel, e))
+                return 1
+            for ziel in bereit:
                 os.replace(ziel + ".verlauf-tmp", ziel)
-                n += 1
-            log("%d Dateien von Stand %s eingespielt (%s/%s)" % (n, stand["id"], spiel, welt))
+            n = len(bereit)
+            if n == 0:
+                log("ABGEBROCHEN, nichts eingespielt: Stand %s enthaelt keine Dateien unter %s/"
+                    % (stand["id"], cdir))
+                return 1
+            log("%d Dateien von Stand %s eingespielt (%s/%s%s)" % (
+                n, stand["id"], spiel, welt, ", nur Charaktere" if nur_charaktere else ""))
             erfolg = True
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        sid3 = stand_anlegen(g, welt, "nach-rollback", zusatz={
+            "vor_rollback_auf": stand["voll"], "vor_rollback_aufzeit": _epoch(stand["zeit"])}) if erfolg else None
+        if erfolg and not sid3:
+            log("WARNUNG: Stand nach-rollback fehlt, der naechste Lauf legt einen kalten an")
     finally:
         _arbiter_cli("--wartung-aus", spiel)
-        if erfolg:
-            # Ein kalter Stand des eingespielten Zustands waere eine Kopie des eben
-            # geholten; der naechste Lauf soll ihn nicht anlegen.
+        if erfolg and sid3:
+            # Ein kalter Stand des eingespielten Zustands waere eine Kopie von nach-rollback;
+            # der naechste Lauf soll ihn nicht anlegen. Fehlt nach-rollback, bleibt der alte
+            # Fingerabdruck stehen und der Lauf holt den Stand nach (sobald der Server ruht).
             z = zustand_lesen()
             z.setdefault(schluessel(spiel, welt), {})["fp"] = fingerabdruck(g, welt)
             zustand_schreiben(z)
@@ -838,7 +911,81 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
         # hinterlassen.
         if (lief and _unit_zustand(g) != "active") or (erfolg and starten):
             _neu_starten(g, welt)
+        _merker_weg(spiel)
     return 0 if erfolg else 1
+
+
+# --------------------------------------------------------------------------- Selbstheilung
+
+def _epoch(iso):
+    """restic-Zeit (Nanosekunden, Zeitzone) als Epoche; None, wenn unlesbar."""
+    import datetime, re
+    try:
+        return datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", iso)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _weg(pfad):
+    try:
+        os.remove(pfad)
+    except OSError:
+        pass
+
+
+def _merker(spiel):
+    return os.path.join(ARBEIT, "rollback-%s.json" % spiel)
+
+
+def _merker_schreiben(spiel, daten):
+    with open(_merker(spiel) + ".tmp", "w") as fh:
+        json.dump(daten, fh)
+    os.replace(_merker(spiel) + ".tmp", _merker(spiel))
+
+
+def _merker_weg(spiel):
+    _weg(_merker(spiel))
+
+
+def _rollback_heilen():
+    """Reste eines abgebrochenen Rollbacks aufraeumen. Laeuft am Anfang von --lauf, also mit
+    der Sperre: haelt dieser Prozess sie, lebt kein Rollback mehr. Rueckgabe: geheilte Spiele.
+
+    Liegt ein Merker, starb der Rollback zwischen Wartung-an und Ende. Dann: .verlauf-tmp-Reste
+    weg (ersetzt wurde mit ihnen noch nichts), Wartung aus (sonst bleibt das Spiel gegen jeden
+    Weckweg gesperrt, bis SpielWartungVergessen nach 6 h meldet), und lief der Server vorher,
+    wird er wieder gestartet. Die Dateien selbst bleiben, wie sie sind: entweder noch ganz der
+    alte Stand oder schon ganz der neue (das Umbenennen ist der einzige Schritt dazwischen),
+    und beide liegen als Stand vor (vor-rollback, Ziel)."""
+    geheilt = []
+    for p in sorted(glob.glob(os.path.join(ARBEIT, "rollback-*.json"))):
+        spiel = os.path.basename(p)[len("rollback-"):-len(".json")]
+        try:
+            with open(p) as fh:
+                m = json.load(fh)
+        except (OSError, ValueError):
+            m = {}
+        g = arb.game_by_name(spiel)
+        if not g:
+            _weg(p)
+            continue
+        log("SELBSTHEILUNG: Rollback %s auf %s (seit %s) wurde nicht beendet" % (
+            spiel, m.get("stand"), time.strftime("%Y-%m-%d %H:%M", time.localtime(m.get("start", 0)))))
+        if not LIVE:
+            log("DRY: wuerde Reste entfernen, Wartung aufheben%s" % (", neu starten" if m.get("lief") else ""))
+            continue
+        parent = g["save"]["parent"]
+        for rest in glob.glob(os.path.join(parent, "**", "*.verlauf-tmp"), recursive=True):
+            _weg(rest)
+        rc, out = _arbiter_cli("--wartung-aus", spiel)
+        if rc != 0:
+            log("SELBSTHEILUNG unvollstaendig: Wartung liess sich nicht aufheben (%s)" % out[-200:])
+            continue
+        if m.get("lief") and _unit_zustand(g) != "active":
+            _neu_starten(g, m.get("welt"))
+        _weg(p)
+        geheilt.append(spiel)
+    return geheilt
 
 
 def _neu_starten(g, welt):
@@ -867,6 +1014,15 @@ def main(argv):
         return 0
     lade_arbiter()
     os.makedirs(ARBEIT, mode=0o700, exist_ok=True)
+    # --liste liest nur (restic snapshots) und wartet nicht auf die Sperre: ein Lauf, der
+    # auf den Autosave wartet, haelt sie bis zu 11 min, und der Chat-Reset lief dann in sein
+    # Timeout, ohne im Spiel zu antworten.
+    if a[0] == "--liste" and len(a) > 1:
+        return cmd_liste(a[1], a[a.index("--welt") + 1] if "--welt" in a[:-1] else None)
+    # SIGTERM (systemctl stop/restart des Chat-Dienstes, der den Rollback als Kind startet)
+    # beendete Python ohne finally: Wartung blieb an, der Server aus. Als SystemExit laufen
+    # die finally-Bloecke (Wartung aus, Neustart). Fuer SIGKILL bleibt _rollback_heilen.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     lock = open(os.path.join(ARBEIT, "lauf.lock"), "w")
     # Lauf, Pflege, Probe und Rollback schliessen sich aus. Ein Lauf, der auf einen
     # Autosave wartet, haelt die Sperre bis zu 11 min; die anderen warten dann.
@@ -883,7 +1039,8 @@ def main(argv):
         return cmd_liste(a[1], wert("--welt"))
     if a[0] == "--zurueckspielen" and len(a) > 2:
         return cmd_zurueckspielen(a[1], a[2], laufend="--laufend" in a, starten="--starten" in a,
-                                  trotz_modsatz="--trotz-modsatz" in a)
+                                  trotz_modsatz="--trotz-modsatz" in a,
+                                  nur_charaktere="--nur-charaktere" in a)
     print(__doc__)
     return 2
 
