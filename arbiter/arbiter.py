@@ -455,7 +455,10 @@ def cmd_create_world(name, wid, label=None, wer=None, owner=False):
 GS_DIR = "/var/backups/game-saves"
 MANUAL_DIR = GS_DIR + "/manual"
 
-TOEPFE = {"taeglich": 60, "manuell": 30, "vor-einspielen": 30, "geloescht": None}
+TOEPFE = {"taeglich": 60, "manuell": 30, "vor-einspielen": 30, "geloescht": None,
+          "hochgeladen": 10}
+# hochgeladen     Spielstaende, die ein Admin vom eigenen Rechner hochgeladen hat
+#                 (cmd_upload_import). Nie ueber --snapshot erreichbar, eigene Rotation.
 GELOESCHT_TAGE = 30
 ADMIN_SICHERUNGEN_JE_TAG = 3
 NEUE_WELTEN_JE_TAG = 1
@@ -810,7 +813,7 @@ def cmd_snapshot(name, world=None, nightly=False, topf="manuell", owner=False):
     Tagesstand in taeglich/, wenn sich die Welt geaendert hat; sonst <topf>/<game>/
     <welt>-<ts>.tar.gz mit Rotation je Topf. Im Topf 'manuell' gilt das Tageslimit fuer
     Admins; der Owner und die automatischen Toepfe sind davon ausgenommen."""
-    if topf not in TOEPFE or topf == "taeglich":
+    if topf not in TOEPFE or topf in ("taeglich", "hochgeladen"):
         audit("[snapshot] unbekannter Topf '%s'" % topf); return 5
     spec = _save_spec(name)
     if not spec:
@@ -1460,6 +1463,13 @@ def cmd_list_snapshots(name):
     out["neue_welten_rest"] = neue_welten_rest(name) if game_multi_world(name) else 0
     out["toepfe"] = {t: TOEPFE[t] for t in TOEPFE}
     out["geloescht_tage"] = GELOESCHT_TAGE
+    # Ob und wie hochgeladen werden darf. erwartet: je Welt die Pflichtdateien mit
+    # eingesetztem Namen, damit die Oberflaeche sagen kann, was im Archiv liegen muss.
+    up = _upload_spec(name)
+    out["hochladen"] = ({"max_mb": int(up.get("max_mb") or HOCHLADEN_VORGABE_MAX_MB),
+                         "heute_rest": {t: max(0, HOCHLADEN_JE_TAG - uploads_heute(name, t)) for t in tokens},
+                         "erwartet": {t: [_expand_world(m, t) for m in up.get("pflicht") or []] for t in tokens}}
+                        if up and game_multi_world(name) else None)
     return out
 
 def cmd_pruefen_welten(name=None):
@@ -1667,6 +1677,267 @@ def cmd_restore(st, name, relfile, laufend=False):
             slot["since"] = time.time(); slot["start_versuch"] = time.time()
         audit("[restore:%s] Server mit eingespieltem Stand wieder gestartet" % name)
     return 0
+
+HOCHLADEN_JE_TAG = 3
+HOCHLADEN_MAX_DATEIEN = 200000
+HOCHLADEN_MAX_ENTPACKT_MB = 4096
+HOCHLADEN_VORGABE_MAX_MB = 512
+RC_UNGUELTIG = 8
+
+
+class UploadAbgelehnt(Exception):
+    """Mit einem Satz, den der Admin lesen kann."""
+
+
+def _upload_spec(name):
+    g = game_by_name(name) or {}
+    return g.get("upload") or None
+
+
+def _upload_pfad(roh):
+    """Ein Archivpfad in sauberer Form, oder None. Kein absoluter Pfad, kein `..`,
+    kein Backslash, kein Nullbyte, keine leeren Segmente. Ein fuehrendes `./` wird
+    abgestreift (tar legt es an, wenn man im Verzeichnis packt)."""
+    if not isinstance(roh, str) or not roh or "\0" in roh or "\\" in roh:
+        return None
+    p = roh
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.rstrip("/")
+    if not p or p.startswith("/"):
+        return None
+    teile = p.split("/")
+    if any(t in ("", ".", "..") for t in teile) or len(teile) > 16:
+        return None
+    return p
+
+
+def _upload_passt(pfad, muster):
+    """Segmentweiser Vergleich: `*` greift nie ueber einen Schraegstrich, `/**` am
+    Ende heisst 'alles darunter'. fnmatch allein liesse `Worlds/*` auch
+    `Worlds/a/b` treffen."""
+    import fnmatch
+    p, m = pfad.split("/"), muster.split("/")
+    if m and m[-1] == "**":
+        kopf = m[:-1]
+        return len(p) > len(kopf) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(p, kopf))
+    return len(p) == len(m) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(p, m))
+
+
+def _upload_verzeichnis_erlaubt(pfad, muster_liste):
+    """Ein Verzeichnis darf bleiben, wenn es auf dem Weg zu einem erlaubten Muster liegt."""
+    p = pfad.split("/")
+    for m in muster_liste:
+        ms = m.split("/")
+        if ms[-1] == "**":
+            ms = ms[:-1]
+            if len(p) > len(ms) and _upload_passt(pfad, m):
+                return True
+        if len(p) <= len(ms) and _upload_passt(pfad, "/".join(ms[:len(p)])):
+            return True
+    return False
+
+
+def _upload_inhalt_pruefen(pfad, kopf, voll):
+    """Formprobe der Pflichtdatei. kopf: die ersten 16 Bytes, voll: Pfad einer
+    Kopie (nur bei .zip gebraucht). Wirft UploadAbgelehnt."""
+    import zipfile
+    if pfad.endswith(".wld"):
+        if kopf[4:11] != b"relogic":
+            raise UploadAbgelehnt("%s ist keine Terraria-Welt (Kennung fehlt)" % pfad)
+    elif pfad.endswith(".twld"):
+        if kopf[:2] != b"\x1f\x8b":
+            raise UploadAbgelehnt("%s ist keine tModLoader-Weltdatei" % pfad)
+    elif pfad.endswith(".zip"):
+        # Factorio: Speicherstand ist selbst ein zip mit level.dat* oder level-init.dat.
+        try:
+            with zipfile.ZipFile(voll) as z:
+                namen = z.namelist()
+        except (zipfile.BadZipFile, OSError):
+            raise UploadAbgelehnt("%s ist kein lesbarer Factorio-Speicherstand" % pfad)
+        if not any(re.search(r"(^|/)level(-init)?\.dat\d*$", n) for n in namen):
+            raise UploadAbgelehnt("%s enthaelt keine level.dat, kein Factorio-Speicherstand" % pfad)
+
+
+def _upload_eintraege(archiv):
+    """(pfad_roh, art, groesse, mtime, oeffnen) je Eintrag; art in {datei, ordner}.
+    Alles andere (Symlink, harter Link, Geraet, FIFO, sparse) bricht ab."""
+    import tarfile, zipfile
+    with open(archiv, "rb") as f:
+        magie = f.read(4)
+    if magie[:2] == b"\x1f\x8b":
+        tf = tarfile.open(archiv, "r:gz")
+        def gen():
+            for m in tf:
+                if m.isdir():
+                    yield m.name, "ordner", 0, m.mtime, None
+                elif m.isreg() and not m.issparse():
+                    yield m.name, "datei", m.size, m.mtime, (lambda m=m: tf.extractfile(m))
+                else:
+                    raise UploadAbgelehnt("Archiv enthaelt einen Link oder eine Sonderdatei (%s)" % m.name)
+            tf.close()
+        return gen()
+    if magie == b"PK\x03\x04":
+        zf = zipfile.ZipFile(archiv)
+        def gen():
+            for i in zf.infolist():
+                typ = (i.external_attr >> 16) & 0o170000
+                if typ not in (0, 0o100000, 0o040000):
+                    raise UploadAbgelehnt("Archiv enthaelt einen Link oder eine Sonderdatei (%s)" % i.filename)
+                mt = time.mktime(i.date_time + (0, 0, -1)) if i.date_time[0] >= 1980 else 0
+                if i.is_dir() or typ == 0o040000:
+                    yield i.filename, "ordner", 0, mt, None
+                else:
+                    yield i.filename, "datei", i.file_size, mt, (lambda i=i: zf.open(i))
+            zf.close()
+        return gen()
+    raise UploadAbgelehnt("Unbekanntes Format, erwartet wird .tar.gz oder .zip")
+
+
+def upload_umpacken(name, world, archiv, ziel):
+    """Pruefen und sauber neu packen. Rueckgabe {dateien, bytes, verworfen, verworfen_zahl}.
+    Schreibt ziel nur bei Erfolg (ueber eine .tmp-Datei daneben)."""
+    import io, shutil, tarfile, tempfile
+    spec = _upload_spec(name)
+    if not spec:
+        raise UploadAbgelehnt("Fuer dieses Spiel gibt es noch keinen Upload")
+    erlaubt = [_expand_world(m, world) for m in spec.get("dateien") or []]
+    pflicht = [_expand_world(m, world) for m in spec.get("pflicht") or []]
+    grenze = HOCHLADEN_MAX_ENTPACKT_MB * 1024 * 1024
+    jetzt = time.time()
+    gesehen, verworfen = set(), []
+    n_dateien, summe, pflicht_treffer = 0, 0, {}
+    os.makedirs(os.path.dirname(ziel), exist_ok=True)
+    tmp = ziel + ".tmp"
+    hilfsordner = tempfile.mkdtemp(prefix="upload-pruefung-")
+    offen = []
+    try:
+        with tarfile.open(tmp, "w:gz") as aus:
+            for roh, art, groesse, mtime, oeffnen in _upload_eintraege(archiv):
+                pfad = _upload_pfad(roh)
+                if pfad is None:
+                    raise UploadAbgelehnt("Unzulaessiger Pfad im Archiv: %r" % roh[:80])
+                if pfad in gesehen:
+                    raise UploadAbgelehnt("Pfad doppelt im Archiv: %s" % pfad)
+                gesehen.add(pfad)
+                if art == "ordner":
+                    if _upload_verzeichnis_erlaubt(pfad, erlaubt):
+                        ti = tarfile.TarInfo(pfad); ti.type = tarfile.DIRTYPE; ti.mode = 0o755
+                        ti.mtime = min(int(mtime or jetzt), int(jetzt)); aus.addfile(ti)
+                    continue
+                if not any(_upload_passt(pfad, m) for m in erlaubt):
+                    verworfen.append(pfad)
+                    continue
+                n_dateien += 1
+                summe += groesse
+                if n_dateien > HOCHLADEN_MAX_DATEIEN:
+                    raise UploadAbgelehnt("Mehr als %d Dateien" % HOCHLADEN_MAX_DATEIEN)
+                if summe > grenze:
+                    raise UploadAbgelehnt("Entpackt groesser als %d MB" % HOCHLADEN_MAX_ENTPACKT_MB)
+                ist_pflicht = any(_upload_passt(pfad, m) for m in pflicht)
+                kopie = os.path.join(hilfsordner, "pflicht") if ist_pflicht and pfad.endswith(".zip") else None
+                # Inhalt mit eigener Zaehlung lesen: die Groesse im Kopf ist eine Behauptung
+                # des Archivs, und ein Eintrag, der mehr liefert, ist eine Bombe.
+                puffer = tempfile.TemporaryFile(dir=hilfsordner)
+                offen.append(puffer)
+                gelesen, kopf = 0, b""
+                with oeffnen() as quelle:
+                    ko = open(kopie, "wb") if kopie else None
+                    try:
+                        while True:
+                            stueck = quelle.read(1024 * 1024)
+                            if not stueck:
+                                break
+                            gelesen += len(stueck)
+                            if gelesen > groesse or gelesen > grenze:
+                                raise UploadAbgelehnt("%s ist groesser als angegeben" % pfad)
+                            if len(kopf) < 16:
+                                kopf += stueck[:16 - len(kopf)]
+                            puffer.write(stueck)
+                            if ko:
+                                ko.write(stueck)
+                    finally:
+                        if ko:
+                            ko.close()
+                if gelesen != groesse:
+                    raise UploadAbgelehnt("%s ist abgeschnitten" % pfad)
+                if ist_pflicht:
+                    if gelesen == 0:
+                        raise UploadAbgelehnt("%s ist leer" % pfad)
+                    _upload_inhalt_pruefen(pfad, kopf, kopie)
+                    for m in pflicht:
+                        if _upload_passt(pfad, m):
+                            pflicht_treffer[m] = pfad
+                puffer.seek(0)
+                ti = tarfile.TarInfo(pfad); ti.size = gelesen; ti.mode = 0o644
+                ti.mtime = min(int(mtime or jetzt), int(jetzt))
+                aus.addfile(ti, puffer)
+                puffer.close()
+        fehlend = [m for m in pflicht if m not in pflicht_treffer]
+        if fehlend:
+            raise UploadAbgelehnt("Im Archiv fehlt %s (passt es zur Welt '%s'?)" % (fehlend[0], world))
+        if n_dateien == 0:
+            raise UploadAbgelehnt("Keine Weltdatei im Archiv")
+        os.replace(tmp, ziel)
+    except UploadAbgelehnt:
+        raise
+    except (OSError, EOFError, ValueError) as e:
+        raise UploadAbgelehnt("Archiv nicht lesbar (%s)" % type(e).__name__)
+    except Exception as e:  # tarfile/zipfile werfen eigene Klassen, alle heissen: kaputt
+        if type(e).__module__ in ("tarfile", "zipfile", "zlib", "gzip"):
+            raise UploadAbgelehnt("Archiv nicht lesbar (%s)" % type(e).__name__)
+        raise
+    finally:
+        for f in offen:
+            f.close()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        shutil.rmtree(hilfsordner, ignore_errors=True)
+    return {"dateien": n_dateien, "bytes": summe, "verworfen": verworfen[:10],
+            "verworfen_zahl": len(verworfen)}
+
+
+def uploads_heute(name, world):
+    tag = datetime.now().strftime("%Y%m%d")
+    return sum(1 for f in _topf_dateien(name, "hochgeladen", world) if f[len(world) + 1:].startswith(tag))
+
+
+def cmd_upload_import(name, archiv, world=None, owner=False):
+    """Hochgeladenes Archiv pruefen und als Sicherung in hochgeladen/ ablegen.
+    Gibt eine JSON-Zeile aus. rc: 0 ok, 5 unbekannt, 6 Tageslimit, 8 Archiv abgelehnt."""
+    def melde(obj, rc):
+        print(json.dumps(obj, ensure_ascii=False))
+        return rc
+    spec = _upload_spec(name)
+    if not spec:
+        return melde({"fehler": "Fuer dieses Spiel gibt es noch keinen Upload."}, 5)
+    if not game_multi_world(name):
+        return melde({"fehler": "Upload nur fuer Spiele mit Welt-Registry."}, 5)
+    active, ids = world_info(name)
+    world = world or active or default_world(name)
+    if world not in ids:
+        return melde({"fehler": "Unbekannte Welt '%s'." % world}, 5)
+    if not owner and uploads_heute(name, world) >= HOCHLADEN_JE_TAG:
+        audit("[hochladen:%s] ABGELEHNT: heute schon %d Uploads fuer '%s'" % (name, HOCHLADEN_JE_TAG, world))
+        return melde({"fehler": "Heute schon %d Uploads fuer diese Welt, morgen wieder." % HOCHLADEN_JE_TAG}, RC_LIMIT)
+    max_mb = int(spec.get("max_mb") or HOCHLADEN_VORGABE_MAX_MB)
+    try:
+        if os.path.getsize(archiv) > max_mb * 1024 * 1024:
+            return melde({"fehler": "Archiv groesser als %d MB." % max_mb}, RC_UNGUELTIG)
+    except OSError:
+        return melde({"fehler": "Archiv nicht gefunden."}, 5)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ziel = os.path.join(GS_DIR, "hochgeladen", name, "%s-%s.tar.gz" % (world, ts))
+    try:
+        ergebnis = upload_umpacken(name, world, archiv, ziel)
+    except UploadAbgelehnt as e:
+        audit("[hochladen:%s] ABGELEHNT fuer '%s': %s" % (name, world, e))
+        return melde({"fehler": str(e)}, RC_UNGUELTIG)
+    rel = os.path.relpath(ziel, GS_DIR)
+    _topf_rotieren(name, "hochgeladen", world)
+    audit("[hochladen:%s] %s angenommen (%d Dateien, %d verworfen)"
+          % (name, rel, ergebnis["dateien"], ergebnis["verworfen_zahl"]))
+    return melde(dict(ergebnis, file=rel, world=world), 0)
 
 def cmd_delete_snapshot(name, relfile, owner=False):
     """Snapshot-Datei loeschen, NUR der Owner. rc: 0 ok, 5 unbekannt/ungueltig, 7 kein Owner."""
@@ -3665,7 +3936,7 @@ def main():
                   "--reservieren", "--freigeben", "--wartung-an", "--wartung-aus",
                   "--status", "--test-precheck", "--create-world", "--rename-world",
                   "--snapshot", "--snapshot-all", "--ausliefern", "--restore",
-                  "--delete-snapshot", "--delete-world",
+                  "--delete-snapshot", "--delete-world", "--upload-import",
                   "--toepfe-einsortieren", "--welt-stand", "--welt-aktiv"}
     is_command = any(a in _CMD_FLAGS for a in sys.argv)
     if is_command:
@@ -3798,7 +4069,7 @@ def main():
             else: audit("[cmd] unbekanntes Game '%s' (bekannt: %s)" % (nm, game_names()))
             return
     _snap_cmds = ("--snapshot", "--snapshot-all", "--ausliefern", "--restore",
-                  "--delete-snapshot", "--delete-world")
+                  "--delete-snapshot", "--delete-world", "--upload-import")
     if any(a in _snap_cmds for a in sys.argv):
         if DRY:
             print("DRY-RUN: Snapshot-/Restore-Kommandos brauchen --live"); sys.exit(1)
@@ -3817,6 +4088,9 @@ def main():
                 rc = cmd_restore(st, sys.argv[i+1], sys.argv[i+2], laufend="--laufend" in sys.argv)
                 save_state(st)
                 sys.exit(rc)
+            if a == "--upload-import" and i+2 < len(sys.argv):
+                if wer: audit("[hochladen:%s] ausgeloest von %s" % (sys.argv[i+1], wer))
+                sys.exit(cmd_upload_import(sys.argv[i+1], sys.argv[i+2], world=world, owner=ist_owner))
             if a == "--delete-snapshot" and i+2 < len(sys.argv):
                 sys.exit(cmd_delete_snapshot(sys.argv[i+1], sys.argv[i+2], owner=ist_owner))
             if a == "--delete-world" and i+2 < len(sys.argv):

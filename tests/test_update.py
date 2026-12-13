@@ -64,6 +64,7 @@ def load(tmpdir, registry=None):
         json.dump(registry or REGISTRY, f)
     m.PROBE_INTERVALL_S = 0
     m.PROBE_TIMEOUT_S = 1
+    m.HERUNTERFAHREN_PAUSE_S = 0
     m.STAENDE_DIR = os.path.join(tmpdir, "staende")
     m.VERSIONEN_FILE = os.path.join(tmpdir, "versionen.json")
     m.AUTO_ERGEBNIS = os.path.join(tmpdir, "auto-update.json")
@@ -628,6 +629,15 @@ class StaendeAufDerPlatte(unittest.TestCase):
                          "kein Zugangsschluessel in der Kopie")
         self.assertEqual(self.m.staende("factorio")[0]["snapshot"], "vor-einspielen/factorio/a.tar.gz")
 
+    def test_gescheiterter_schnappschuss_loescht_den_alten_vermerk(self):
+        """Restfund 072169bc: ein zweites Sichern ohne Schnappschuss liess den alten
+        Vermerk stehen, --mit-welt spielte dann eine Welt von frueher ein."""
+        self.m.stand_sichern(self.g, "2.1.24", "vor-einspielen/factorio/a.tar.gz")
+        self.m.stand_sichern(self.g, "2.1.24", None)
+        s = self.m.staende("factorio")[0]
+        self.assertIsNone(s.get("snapshot"))
+        self.assertEqual(s.get("snapshot_frueher"), "vor-einspielen/factorio/a.tar.gz")
+
     def test_zurueckspielen_schuetzt_einstellungen_welt_und_token(self):
         self.m.stand_sichern(self.g, "2.1.24")
         # Update simulieren: neues Programm, neue Datei, geaenderte Einstellungen.
@@ -731,6 +741,23 @@ class Zurueckdrehen(unittest.TestCase):
         self.a.laeuft = True
         self.assertEqual(self.m.zurueck("valheim", None, False, live=True), 4)
         self.assertEqual(self.getauscht, [])
+
+    def test_server_der_nicht_stoppt_wird_nicht_getauscht(self):
+        """Restfund 072169bc: die Rueckgabe von --sleep wurde nicht gelesen."""
+        self.a.laeuft = True
+        vorher = self.m.arbiter
+
+        def arbiter(*args, live=False):
+            if args[0] == "--sleep":
+                self.a.schritte.append("--sleep gescheitert")
+                return 1, "Lock belegt"
+            return vorher(*args, live=live)
+
+        self.m.arbiter = arbiter
+        self.assertEqual(self.m.zurueck("valheim", None, False, live=True), 1)
+        self.assertEqual(self.getauscht, [])
+        self.assertEqual(self.a.gesichert, [])
+        self.assertIn("--wartung-aus valheim", self.a.schritte, "Wartung faellt auch hier")
 
     def test_unbekannter_stand(self):
         self.assertEqual(self.m.zurueck("valheim", "gibtsnicht", False, live=True), 1)

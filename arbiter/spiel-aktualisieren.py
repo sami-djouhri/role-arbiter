@@ -110,6 +110,8 @@ HALTEN = "HALTEN"
 LEITSTAND_DATEI = "LEITSTAND"
 # Was vom Programm gesichert wird. Steam: das ganze Installationsverzeichnis (die Welten
 # liegen bei allen Steam-Spielen hier ausserhalb, siehe save.parent in games.json).
+HERUNTERFAHREN_PAUSE_S = 5
+
 # Factorio: nur bin/, data/ und mods/; saves/, config/ und die Welt-Mod-Saetze mods-<id>
 # liegen im selben Ordner und gehoeren nicht zum Programm.
 FACTORIO_TEILE = ("bin", "data", "mods")
@@ -169,6 +171,22 @@ def schlafen_wenn_leer(name):
         return False
     arbiter("--sleep", name, live=True)
     return True
+
+
+def herunterfahren(name):
+    """--sleep und danach nachsehen, ob der Dienst wirklich steht. (ok, meldung).
+
+    Der Rueckgabewert von --sleep allein sagt nichts: der Arbiter kann am Lock oder
+    am Platzhalter scheitern, und dann tauschte der Lauf Programm oder Mods unter einem
+    laufenden Server (Restfund 072169bc). Deshalb zaehlt der gemessene Zustand."""
+    rc, out = arbiter("--sleep", name, live=True)
+    time.sleep(HERUNTERFAHREN_PAUSE_S)
+    z = zustand(name)
+    if rc != 0 or z.get("service_active") or z.get("error"):
+        return False, "%s steht nicht (rc=%d, %s): %s" % (
+            name, rc, "Dienst laeuft noch" if z.get("service_active") else (z.get("error") or "Zustand ok"),
+            (out or "").strip()[-200:])
+    return True, "%s heruntergefahren" % name
 
 
 def registry():
@@ -507,7 +525,13 @@ def stand_sichern(g, stand, snapshot=None, schonen=()):
     if os.path.isfile(meta_pfad):
         with open(meta_pfad) as f:
             meta = json.load(f)
-        meta["snapshot"] = snapshot or meta.get("snapshot")
+        # Der Schnappschuss gehoert zu DIESEM Sichern. Scheitert er, darf der alte
+        # Vermerk nicht stehen bleiben: --mit-welt spielte sonst eine Welt von frueher
+        # ein, und `gesichert` behauptete einen frischen Stand (Restfund 072169bc).
+        # Der alte Pfad bleibt als snapshot_frueher fuer den Handweg lesbar.
+        if meta.get("snapshot") and meta.get("snapshot") != snapshot:
+            meta["snapshot_frueher"] = meta["snapshot"]
+        meta["snapshot"] = snapshot
         meta["gesichert"] = jetzt
     else:
         tmp = ziel + ".tmp"
@@ -876,13 +900,17 @@ def aktualisieren(name, live, probestart=True, mods=False):
 
         if lief_vorher:
             sagen("   Server herunterfahren (Welt speichern, Platzhalter uebernimmt)")
-            arbiter("--sleep", name, live=True)
-            time.sleep(5)
+            ok, meldung = herunterfahren(name)
+            if not ok:
+                sagen("   FEHLER: %s -> nichts eingespielt" % meldung)
+                return 1
         for n, _gn, lief in mit:
             if lief:
                 sagen("   %s herunterfahren (teilt die Mods)" % n)
-                arbiter("--sleep", n, live=True)
-                time.sleep(5)
+                ok, meldung = herunterfahren(n)
+                if not ok:
+                    sagen("   FEHLER: %s -> nichts eingespielt" % meldung)
+                    return 1
 
         sagen("   Welt-Schnappschuss anlegen")
         # Topf vor-einspielen, nicht manuell: das ist eine Sicherung vor einer Aenderung,
@@ -1171,8 +1199,10 @@ def zurueck(name, ziel, mit_welt, live, probestart=True):
         wartung_gesetzt = True
         if lief_vorher:
             sagen("   Server herunterfahren")
-            arbiter("--sleep", name, live=True)
-            time.sleep(5)
+            ok, meldung = herunterfahren(name)
+            if not ok:
+                sagen("   FEHLER: %s -> nichts zurueckgespielt" % meldung)
+                return 1
         rc, out = arbiter("--snapshot", name, *_probewelt_arg(name), "--topf", "vor-einspielen",
                           "--wer", "system:zurueck", live=True)
         # Den abgeloesten Stand ebenfalls aufheben: so fuehrt derselbe Befehl wieder vorwaerts.

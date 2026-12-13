@@ -31,6 +31,10 @@ Endpunkte:
   POST /restore/<game>   Bearer <token>, JSON {"file"}  -> Snapshot zurueckspielen (nur bei
                                          gestopptem Spiel, rc=4 sonst; prerestore-Sicherung vorher)
   POST /snapshots/<game>/delete  Bearer <OWNER-token>, JSON {"file"}  -> Snapshot-Datei loeschen
+  POST /upload/<game>?world=<id>  Bearer <token>, Rumpf = Archiv (.tar.gz/.zip, Content-Length
+                                         Pflicht, hoechstens UPLOAD_MAX_MB) -> Arbiter prueft und packt
+                                         neu nach hochgeladen/; eingespielt wird danach ueber /restore.
+                                         rc 8 = Archiv abgelehnt (Grund in "fehler"), 6 = Tageslimit
   POST /update/<game>  Bearer <OWNER-token>  -> 'spiel-aktualisieren <game> --live' im Hintergrund
                                          (eigene systemd-Unit, ueberlebt einen Bridge-Neustart).
                                          202 gestartet, 403 kein Owner, 409 kein automatischer Weg
@@ -60,6 +64,10 @@ WORLD_ID_RE = re.compile(r"^[a-z0-9-]{3,24}$")
 # Snapshot-Dateien wie von --list-snapshots geliefert (relativ zu /var/backups/game-saves);
 # strengere Pruefung (Existenz, Game-Zuordnung) macht der Arbiter selbst.
 SNAP_FILE_RE = re.compile(r"^[a-z0-9][A-Za-z0-9._/-]{0,120}\.tar\.gz$")
+# Hochgeladene Archive: root-eigener Eingang, nach jedem Aufruf wieder leer. Die Grenze hier
+# ist die groesste je Spiel (Zomboid 2048 MB); die Grenze je Spiel setzt der Arbiter.
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/var/lib/game-arbiter/hochladen-eingang")
+UPLOAD_MAX_MB = int(os.environ.get("UPLOAD_MAX_MB", "2048"))
 
 BIND    = os.environ.get("WAKE_BIND", "192.0.2.10")
 PORT    = int(os.environ.get("WAKE_PORT", "8129"))
@@ -276,11 +284,61 @@ class H(BaseHTTPRequestHandler):
             return json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             return None
+    def _upload(self, game, world):
+        """Rumpf in eine root-eigene Datei unter UPLOAD_DIR schreiben, dann den Arbiter
+        pruefen lassen. Die Bridge selbst prueft nur Groesse und Laenge; was im Archiv
+        steht, entscheidet allein cmd_upload_import (eine Stelle, mit Tests)."""
+        import tempfile
+        try:
+            laenge = int(self.headers.get("Content-Length") or "-1")
+        except ValueError:
+            laenge = -1
+        if laenge <= 0:
+            return self._send(411, {"error": "Content-Length fehlt"})
+        if laenge > UPLOAD_MAX_MB * 1024 * 1024:
+            return self._send(413, {"error": "zu gross", "max_mb": UPLOAD_MAX_MB})
+        os.makedirs(UPLOAD_DIR, mode=0o700, exist_ok=True)
+        fd, pfad = tempfile.mkstemp(dir=UPLOAD_DIR, prefix="eingang-")
+        try:
+            rest = laenge
+            with os.fdopen(fd, "wb") as f:
+                while rest > 0:
+                    stueck = self.rfile.read(min(rest, 1024 * 1024))
+                    if not stueck:
+                        return self._send(400, {"error": "Rumpf kuerzer als Content-Length"})
+                    f.write(stueck); rest -= len(stueck)
+            extra = ["--world", world] if world else []
+            r = subprocess.run([sys.executable, ARBITER, "--live", "--upload-import", game, pfad,
+                                *extra, "--wer", self._wer(), *self._owner_flags()],
+                               capture_output=True, text=True, timeout=900)
+            zeilen = (r.stdout or "").strip().splitlines()
+            try:
+                ergebnis = json.loads(zeilen[-1]) if zeilen else {}
+            except ValueError:
+                ergebnis = {}
+            return self._send(200, dict(ergebnis, action="upload/" + game, rc=r.returncode,
+                                        log=zeilen[-6:-1]))
+        except subprocess.TimeoutExpired:
+            return self._send(504, {"error": "arbiter timeout", "action": "upload/" + game})
+        finally:
+            try:
+                os.remove(pfad)
+            except OSError:
+                pass
+
     def do_POST(self):
         parsed = urlparse(self.path)
         parts  = parsed.path.strip("/").split("/")
         if not self._authed():
             return self._send(401, {"error": "invalid or missing bearer token"})
+        if len(parts) == 2 and parts[0] == "upload":
+            game = parts[1]
+            if game not in known_games():
+                return self._send(400, {"error": "unknown game", "known": known_games()})
+            world = parse_qs(parsed.query).get("world", [""])[0]
+            if world and not WORLD_ID_RE.match(world):
+                return self._send(400, {"error": "invalid world id"})
+            return self._upload(game, world)
         # Minecraft (on-demand-Rolle wie jedes Game): /mc/start | /mc/stop = --start-mc/--stop-mc
         # (= --wake/--sleep minecraft). Alternativ auch generisch via /wake/minecraft (minecraft ist
         # in --list-games). rc==3 = Konflikt (belegte Rolle hat Vorrang) -> Bot zeigt Erzwingen-Button.

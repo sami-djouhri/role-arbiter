@@ -82,6 +82,7 @@
       "min_free_mb": 2000,
       "ram_mb": 1600,
       "idle_timeout_s": 1200,
+      "upload": {"dateien": ["Worlds/{W}.wld", "Worlds/{W}.twld"], "pflicht": ["Worlds/{W}.wld"], "max_mb": 256},
       "save": {
         "parent": "/home/terraria",
         "pre_cmd": "/usr/local/bin/mods-snapshot.sh",
@@ -169,6 +170,7 @@
       "min_free_mb": 2000,
       "ram_mb": 1600,
       "idle_timeout_s": 1200,
+      "upload": {"dateien": ["wildwuchs/{W}.wld", "wildwuchs/{W}.twld"], "pflicht": ["wildwuchs/{W}.wld"], "max_mb": 256},
       "save": {
         "parent": "/home/terraria",
         "items": [],
@@ -237,6 +239,7 @@
       "min_free_mb": 2500,
       "ram_mb": 2000,
       "idle_timeout_s": 1200,
+      "upload": {"dateien": ["Worlds/{W}.wld", "Worlds/{W}.twld"], "pflicht": ["Worlds/{W}.wld"], "max_mb": 256},
       "save": {
         "parent": "/home/terraria/calamity",
         "_pre_cmd_note": "Schreibt Mods/MANIFEST.txt mit Workshop-ID und Fassung je Mod dieses Satzes, bevor getart wird. Bis 2026-10-15 gab es das hier nicht: mods-snapshot.sh ist auf /home/terraria hartkodiert, also auf den Thorium-Satz, und calamity/Mods enthielt nur die enabled.json. Die nennt NAMEN, keine Fassungen. Die .tmod-Binaries liegen hier bewusst nicht im Tar (CalamityMod und seine Musik wiegen zusammen 308 MB gegen 14 MB Welt-Tar), sie stecken im restic-Satz von /home -- aber der Workshop-Cache haelt bis zu fuenf Fassungen je Mod nebeneinander und sagt nicht, welche die Welt geschrieben hat. Genau das ist das Manifest: ein KB, das die Frage in zwei Jahren beantwortet.",
@@ -304,6 +307,7 @@
       "min_free_mb": 2500,
       "ram_mb": 2000,
       "idle_timeout_s": 1200,
+      "upload": {"dateien": ["worlds_local/{W}/**"], "pflicht": ["worlds_local/{W}/_main.*.db2"], "max_mb": 512},
       "save": {
         "parent": "/home/valheim/data",
         "items": [],
@@ -350,6 +354,7 @@
       "min_free_mb": 2000,
       "ram_mb": 1500,
       "idle_timeout_s": 1200,
+      "upload": {"dateien": ["saves/{w}.zip"], "pflicht": ["saves/{w}.zip"], "max_mb": 512},
       "save": {
         "parent": "/home/factorio/factorio",
         "items": [
@@ -415,6 +420,7 @@
       "min_free_mb": 5000,
       "ram_mb": 4200,
       "idle_timeout_s": 1200,
+      "upload": {"dateien": ["Saves/Multiplayer/{w}/**"], "pflicht": ["Saves/Multiplayer/{w}/map_meta.bin"], "max_mb": 2048},
       "save": {
         "parent": "/home/zomboid/Zomboid",
         "items": [],
