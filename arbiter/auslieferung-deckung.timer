@@ -1,0 +1,17 @@
+[Unit]
+Description=Ausgelieferte Welt-Archive taeglich auf Zugangsdaten pruefen
+
+[Timer]
+# 05:10, also NACH dem Nachtlauf (04:15, legt die Archive an) und nach restic (04:45).
+# Die Reihenfolge ist umgekehrt zu welten-deckung, und zwar aus einem Grund: jene prueft
+# die MUSTER, bevor damit gesichert wird; diese prueft das ERGEBNIS, nachdem es entstanden
+# ist. Eine Pruefung vor dem Lauf saehe hier die Archive des Vortags.
+# Der Nachtlauf prueft ohnehin selbst (letzter Schritt in welten-schnappschuss.sh).
+# Dieser Timer ist nicht dessen Wiederholung, sondern die Zusicherung daneben: ein Schritt
+# am Ende eines anderen Laufs faellt mit ihm aus, ein eigener Timer nicht.
+OnCalendar=*-*-* 05:10:00
+Persistent=true
+AccuracySec=5m
+
+[Install]
+WantedBy=timers.target

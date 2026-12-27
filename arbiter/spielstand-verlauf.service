@@ -1,0 +1,15 @@
+[Unit]
+# Feinkoernige Spielstaende (seit 2026-11-11), Einzelheiten im Kopf von spielstand-verlauf.py.
+# Alle 15 min: bei Spielern ein Stand nach dem naechsten Autosave (wartet bis zu 11 min),
+# nach Sitzungsende ein kalter Stand. Ohne Spieler und ohne Aenderung tut der Lauf nichts
+# ausser ein paar stat()-Aufrufen.
+# ⚠️ Liest nur am Spiel-Ort, schreibt nur ins eigene Repo. Startet und stoppt kein Spiel.
+Description=Spielstand-Verlauf: Stand bei Spielern oder nach Sitzungsende
+Documentation=http://192.0.2.10:8103/games/game-arbiter
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/game-arbiter/spielstand-verlauf.py --lauf --live
+TimeoutStartSec=14min
+Nice=10
+IOSchedulingClass=idle

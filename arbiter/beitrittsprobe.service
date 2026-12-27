@@ -1,0 +1,19 @@
+[Unit]
+# Naechtliche Beitrittsprobe: weckt jedes Spiel einzeln ueber den Arbiter, spricht den echten
+# Server ueber sein Protokoll an und legt ihn wieder schlafen (Stufen und Grenzen im Kopf
+# von beitrittsprobe.py). Ergebnis in status.json (games.beitrittsprobe) und als Metrik.
+Description=Spiele: naechtliche Beitrittsprobe
+Documentation=http://192.0.2.10:8103/games/game-arbiter
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Ohne TEXTFILE_DIR laeuft die Probe sauber und meldet nichts an Prometheus.
+Environment=TEXTFILE_DIR=/var/lib/prometheus/node-exporter
+Environment=BEITRITT_ADRESSE=192.0.2.10
+ExecStart=/usr/bin/python3 /opt/game-arbiter/beitrittsprobe.py --live
+# rc 1 = mindestens ein Spiel gescheitert: das meldet die Metrik, die Unit soll dafuer
+# nicht in systemctl --failed stehen.
+SuccessExitStatus=1
+TimeoutStartSec=2h
+Nice=10

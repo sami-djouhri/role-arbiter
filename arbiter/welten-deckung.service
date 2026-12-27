@@ -1,0 +1,31 @@
+[Unit]
+# Deckungspruefung der Welt-Sicherungs-Muster (seit 2026-10-11).
+#
+# Warum es diesen Waechter gibt: die Muster in games.json (save.world_items) sagen,
+# welche Dateien zu einer Welt gehoeren. Wechselt ein Spiel sein Dateiformat, treffen sie
+# weiter etwas und sichern trotzdem das Falsche. Genau das stand am 2026-10-11 bei Valheim
+# fast im Repo: das Muster worlds_local/<Welt>.db* traf Greenleaf.db.old vom 22.08., der
+# aktive Stand liegt aber seit einem Valheim-Update als VERZEICHNIS daneben. Der Nachtlauf
+# haette ein gueltiges Tar mit einem sieben Wochen alten Weltstand geschrieben, und
+# auffallen wuerde das beim Zurueckspielen.
+#
+# Darum fragt die Pruefung nicht 'trifft das Muster etwas', sondern umgekehrt: 'bleibt am
+# Spiel-Ort eine Datei uebrig, die den Weltnamen traegt und von keinem Muster erfasst
+# ist'. Was bewusst draussen bleibt, steht je Spiel in save.deckung_ignorieren.
+#
+# ⚠️ Der Lauf ist read-only (ls und find am Spiel-Ort) und startet kein Spiel.
+Description=Welt-Sicherungs-Muster gegen die echten Dateien pruefen
+Documentation=http://192.0.2.10:8103/games/game-arbiter
+
+[Service]
+Type=oneshot
+# Ohne Spielnamen: nur der vollstaendige Lauf schreibt die Metrik. Ein Einzellauf wuerde
+# das Aggregat auf dieses eine Spiel eindampfen, siehe _metrik_welten_deckung.
+ExecStart=/usr/bin/python3 /opt/game-arbiter/arbiter.py --pruefen-welten
+# rc 1 heisst 'es gibt Funde', nicht 'der Lauf ist gescheitert'. Ohne diese Zeile stuende
+# die Unit bei jedem Fund auf failed, und ein echter Abbruch (rc 2, Python-Fehler) waere
+# davon nicht mehr zu unterscheiden.
+SuccessExitStatus=0 1
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

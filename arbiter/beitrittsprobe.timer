@@ -1,0 +1,10 @@
+[Unit]
+Description=Spiele: naechtliche Beitrittsprobe (04:40, nach dem Welt-Schnappschuss 04:15)
+
+[Timer]
+OnCalendar=*-*-* 04:40:00
+RandomizedDelaySec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

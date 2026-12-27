@@ -1,0 +1,8 @@
+{
+  "_note": "Vorlage fuer /etc/spielstand-verlauf/chat-reset.json auf gamehost (liegt NICHT im Repo: Spielernamen und SteamIDs). berechtigt = Chat-Namen, steamids = SSC-Ordner, die auf Instanzen mit serverseitigen Charakteren zusaetzlich passen muessen.",
+  "berechtigt": ["Spielername1", "Spielername2"],
+  "steamids": ["76561190000000001", "76561190000000002"],
+  "spieler_limit": 1,
+  "mindestalter_s": 300,
+  "bestaetigung_s": 120
+}

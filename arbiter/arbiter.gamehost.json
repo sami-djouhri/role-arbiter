@@ -1,0 +1,10 @@
+{
+  "_comment": "Host-Profil des Spiele-VPS. Es sagt dem Arbiter, welche Rollen es hier ueberhaupt GIBT. Minecraft (LXC 203) und das Windows-AD-Lab (VM 210/211) stehen im Heim-Cluster auf Node .18 -- ohne diese Datei wuerde jeder Tick hier vergeblich pct/qm aufrufen und 'absent' melden. Fehlt die Datei, gilt das .18-Verhalten: beide Rollen an.",
+  "node": "gamehost",
+  "_ausliefern_note": "Wo die Clan-Seite (games.saganta.de) ihre Welten-Downloads liest. Steht hier und nicht im Code, weil es diesen Ordner auf Node .18 nicht gibt -- ohne Eintrag liefert der Arbiter dort nichts aus und verhaelt sich wie vorher. Das Ausliefern ist seit dem 2026-10-17 NICHT mehr ein rsync der Sicherung: es packt jedes Archiv um und leert die unter save.geheim benannten Zugangsdaten. Vorher war die Sicherung die Download-Datei, und damit standen in sieben der neun Archive das gemeinsame Beitritts-Passwort und die RCON-/Admin-Passwoerter von Zomboid, Avorion und DayZ im Klartext -- ladbar fuer jedes freigeschaltete Mitglied.",
+  "ausliefern_dir": "/opt/game-dashboard/worlds",
+  "roles": {
+    "minecraft": false,
+    "lab": false
+  }
+}

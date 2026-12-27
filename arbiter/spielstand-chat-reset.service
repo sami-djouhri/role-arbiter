@@ -1,0 +1,19 @@
+[Unit]
+# Rollback aus dem Spiel per Chat (!reset, !reset ja), Einzelheiten im Kopf von spielstand-chat-reset.py.
+# Liest das Journal der Terraria-Units, antwortet ueber die Konsolen-Pipe, ruft spielstand-verlauf.
+Description=Spielstand-Verlauf: Rollback per Chat-Befehl
+Documentation=http://192.0.2.10:8103/games/game-arbiter
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/game-arbiter/spielstand-chat-reset.py
+Restart=always
+RestartSec=10
+Nice=5
+# Ein Rollback laeuft als Kind dieses Dienstes; bei stop/restart bekommt er SIGTERM und
+# braucht fuer Wartung-aus und Neustart bis zu 3 min (danach SIGKILL, dann heilt --lauf).
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target
