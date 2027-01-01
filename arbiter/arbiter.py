@@ -795,7 +795,12 @@ def _shrink_ok(tmp, dest, max_pct):
           % (new / 1048576.0, old / 1048576.0, max_pct, dest))
     return False
 
+# Grund des letzten Fehlschlags von _snap_tar: "pruefung" (validate schlug an), "leer"
+# (keine Dateien) oder None. Nur das Rueckspielen wertet ihn aus (cmd_snapshot vorab=True).
+_SNAP_GRUND = {"grund": None}
+
 def _snap_tar(ctx, parent, items, dest, check="", shrink_max_pct=None, exclude=None):
+    _SNAP_GRUND["grund"] = None
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = dest + ".tmp"
     # ⚠️ Die Ausschluss-Muster werden GEQUOTET, die items nicht -- und das ist kein
@@ -827,6 +832,7 @@ def _snap_tar(ctx, parent, items, dest, check="", shrink_max_pct=None, exclude=N
         finally:
             _lxc_unmount(ctx["ctid"])
     if rc == _CHECK_RC:
+        _SNAP_GRUND["grund"] = "pruefung"
         audit("[snapshot] Welt-Pruefung fehlgeschlagen: %s, alter Stand bleibt unangetastet"
               % ((err or "").strip().splitlines() or ["ohne Angabe"])[-1])
         try: os.remove(tmp)
@@ -840,6 +846,8 @@ def _snap_tar(ctx, parent, items, dest, check="", shrink_max_pct=None, exclude=N
         if rc in (0, 1) and os.path.getsize(tmp) > 0 and _shrink_ok(tmp, dest, shrink_max_pct):
             os.replace(tmp, dest)
             return True
+        if rc in (0, 1) and os.path.getsize(tmp) == 0:
+            _SNAP_GRUND["grund"] = "leer"
     except OSError:
         pass
     try: os.remove(tmp)
@@ -1010,7 +1018,7 @@ def _nightly_ziel(name, token, multi):
     return (os.path.join(GS_DIR, name, token + ".tar.gz") if multi
             else os.path.join(GS_DIR, name + ".tar.gz"))
 
-def cmd_snapshot(name, world=None, nightly=False, topf="manuell", owner=False):
+def cmd_snapshot(name, world=None, nightly=False, topf="manuell", owner=False, vorab=False):
     """Welt-Snapshot. rc: 0 ok, 1 Fehler, 5 unbekannt/ungueltig, 6 Tageslimit.
     nightly=True -> festes Ziel (GS/<game>[/<welt>].tar.gz, per os.replace ersetzt) plus
     Tagesstand in taeglich/, wenn sich die Welt geaendert hat; sonst <topf>/<game>/
@@ -1053,6 +1061,15 @@ def cmd_snapshot(name, world=None, nightly=False, topf="manuell", owner=False):
                    check=_check_frag(spec.get("validate"), world),
                    shrink_max_pct=(spec.get("shrink_max_pct", 50) if nightly else None),
                    exclude=spec.get("exclude"))
+    if not ok and vorab and _SNAP_GRUND["grund"] == "pruefung":
+        # Vor dem Rueckspielen: eine Welt, die die Pruefung nicht besteht, ist genau der Fall,
+        # fuer den man zurueckspielt. Sie wird trotzdem gesichert (ohne Pruefung), damit auch
+        # ein Fehlalarm der Pruefung nichts kostet, und das Rueckspielen bleibt moeglich.
+        audit("[snapshot:%s] Welt besteht die Pruefung nicht, Vorab-Sicherung ohne Pruefung" % name)
+        ok = _snap_tar(ctx, spec["parent"], items, dest, exclude=spec.get("exclude"))
+    if not ok and vorab and _SNAP_GRUND["grund"] == "leer":
+        audit("[snapshot:%s] keine Weltdateien vorhanden, Vorab-Sicherung entfaellt" % name)
+        return 0
     if ok:
         sz = run("du -h '%s' | cut -f1" % dest)[1]
         audit("[snapshot:%s] %s ok (%s)" % (name, os.path.relpath(dest, GS_DIR), sz))
@@ -1809,8 +1826,8 @@ def cmd_restore(st, name, relfile, laufend=False):
     laufend=True (Vorgabe 2026-10-04, "auch mit Spielern, nach Warnung"): laeuft der
     Server, bekommen die Spieler EINSPIELEN_VORWARNUNG_S vorher eine Ansage und 10 s vorher
     eine zweite; dann wird gespeichert und gestoppt, eingespielt und mit derselben Welt
-    wieder gestartet. Der Befehl haelt dabei die Arbiter-Sperre, der Tick kann das Spiel
-    also nicht mitten im Einspielen wieder hochziehen. Ohne laufend bleibt es beim
+    wieder gestartet. Bei moeglichem Teilstand bleibt das Spiel in Wartung, auch
+    ueber das Ende der Arbiter-Sperre hinaus. Ohne laufend bleibt es beim
     bisherigen Verhalten: bei laufendem Spiel rc 4."""
     spec = _save_spec(name)
     if not spec:
@@ -1818,52 +1835,112 @@ def cmd_restore(st, name, relfile, laufend=False):
     src = _valid_snapfile(name, relfile)
     if not src:
         audit("[restore:%s] ungueltige Datei '%s'" % (name, relfile)); return 5
-    neu_starten = False
-    if _game_running(name) or game_reserved(st, name) or st.get("reservation") == name:
+    laeuft = _game_running(name)
+    if laeuft or game_reserved(st, name) or st.get("reservation") == name:
         g = game_by_name(name)
-        if not laufend or not g or mc_sonderrolle(name):
-            audit("[restore:%s] ABGELEHNT: Spiel laeuft oder ist reserviert, erst stoppen" % name); return 4
-        if _game_running(name):
-            vor = EINSPIELEN_VORWARNUNG_S
-            ankuendigen(g, "Die Welt wird in %d Sekunden auf einen frueheren Stand zurueckgesetzt" % vor)
-            if not DRY: time.sleep(max(0, vor - 10))
-            ankuendigen(g, "Zuruecksetzen in 10 Sekunden, bitte gleich neu verbinden")
-            if not DRY: time.sleep(10)
-            audit("[restore:%s] laufender Server: angekuendigt, jetzt speichern und stoppen" % name)
-            if not game_stop(g):
-                audit("[restore:%s] ABGEBROCHEN: Server liess sich nicht stoppen" % name); return 1
-            neu_starten = True
-            # Mit der Welt neu starten, die LIEF, nicht mit der eingespielten: wer bei laufender
-            # Welt A einen Stand von Welt B einspielt, will A nicht verlassen. Gestoppt wird
-            # trotzdem, weil das Archiv auch geteilte Dateien traegt (Mods, serverconfig).
-            welt_vorher = world_info(name)[0]
+        if not laufend or not g or mc_sonderrolle(name) or (laeuft and game_in_wartung(st, name)):
+            audit("[restore:%s] ABGELEHNT: Spiel laeuft oder ist reserviert, erst stoppen" % name)
+            return 4
+    # Bis zum Ende lesen, auch hinter den Nullbloecken (gzip-Pruefsumme).
+    rc, _, err = run("tar --ignore-zeros -tzf %s >/dev/null" % shlex.quote(src), timeout=600)
+    if rc != 0:
+        audit("[restore:%s] Archiv nicht lesbar (rc=%s): %s" % (name, rc, (err or "")[:200]))
+        return 1
+    if _game_running(name) != laeuft:
+        audit("[restore:%s] Serverzustand waehrend der Archivpruefung gewechselt, Abbruch" % name)
+        return 4
+    if not laeuft:
+        return _restore_offline(st, name, relfile, spec, src)
+
+    vor = EINSPIELEN_VORWARNUNG_S
+    ankuendigen(g, "Die Welt wird in %d Sekunden auf einen frueheren Stand zurueckgesetzt" % vor)
+    if not DRY: time.sleep(max(0, vor - 10))
+    ankuendigen(g, "Zuruecksetzen in 10 Sekunden, bitte gleich neu verbinden")
+    if not DRY: time.sleep(10)
+    audit("[restore:%s] laufender Server: angekuendigt, jetzt speichern und stoppen" % name)
+    # Mit der Welt neu starten, die LIEF, nicht mit der eingespielten: wer bei laufender
+    # Welt A einen Stand von Welt B einspielt, will A nicht verlassen. Gestoppt wird
+    # trotzdem, weil das Archiv auch geteilte Dateien traegt (Mods, serverconfig).
+    welt_vorher = world_info(name)[0]
+    if not game_stop(g):
+        audit("[restore:%s] ABGEBROCHEN: Server liess sich nicht stoppen" % name); return 1
+    rc = 1
+    try:
+        rc = _restore_offline(st, name, relfile, spec, src)
+    finally:
+        if game_in_wartung(st, name):
+            audit("[restore:%s] Wartung bleibt aktiv, kein Neustart. Spielstand pruefen." % name)
+        elif not _restore_neustart(st, g, welt_vorher, rc):
+            rc = 1
+    return rc
+
+
+def _restore_neustart(st, g, welt_vorher, rc):
+    name = g["name"]
+    try:
+        gestartet = game_start(g, world=welt_vorher)
+    except Exception as exc:
+        audit("[restore:%s] Startfehler: %s" % (name, type(exc).__name__))
+        gestartet = False
+    if gestartet:
+        slot = game_slot(st, name)
+        if slot is not None:
+            slot["since"] = slot["start_versuch"] = time.time()
+        audit("[restore:%s] Server wieder gestartet" % name)
+    else:
+        stand = "Stand eingespielt" if rc == 0 else "Einspielen fehlgeschlagen"
+        audit("[restore:%s] %s, Neustart FEHLGESCHLAGEN" % (name, stand))
+    return gestartet
+
+
+def _restore_offline(st, name, relfile, spec, src):
     ctx = _snap_ctx(name)
     if not ctx:
         audit("[restore:%s] steht in keiner Registry" % name); return 5
     active, ids = world_info(name)
     world = _world_from_fname(os.path.basename(relfile), ids) if game_multi_world(name) else None
-    # Sicherheits-Snapshot des aktuellen Stands (best-effort: Welt kann leer sein)
-    if game_multi_world(name) and world in ids:
-        cmd_snapshot(name, world=world, topf="vor-einspielen")
-    elif not game_multi_world(name):
-        cmd_snapshot(name, topf="vor-einspielen")
+    # Bei geloeschter Zielwelt die aktive Welt samt geteilten Dateien sichern.
+    if game_multi_world(name):
+        rc = cmd_snapshot(name, world=world if world in ids else active, topf="vor-einspielen",
+                          vorab=True)
+    else:
+        rc = cmd_snapshot(name, topf="vor-einspielen", vorab=True)
+    if rc != 0:
+        audit("[restore:%s] ABGEBROCHEN: Vorab-Sicherung fehlgeschlagen (rc=%s)" % (name, rc))
+        return 1
+    # Die Arbiter-Sperre endet beim Prozessabbruch. Wartung ueberlebt ihn
+    # und blockiert auch den naechsten Tick und die Platzhalter.
+    vorher = game_in_wartung(st, name)
+    # Auch ein Update loest im finally seine Wartung. Es darf die Sperre
+    # nach einem abgebrochenen Rueckspielen weder loeschen noch ersetzen.
+    sperre = {"seit": time.time(), "stand_pruefen": True,
+              "grund": "Rueckspielen nicht abgeschlossen, Spielstand pruefen"}
+    st.setdefault("wartung", {})[name] = sperre
+    try:
+        save_state(st)
+    except OSError:
+        _wartung_zurueck(st, name, vorher)
+        audit("[restore:%s] Wartung nicht speicherbar, nichts entpackt" % name)
+        return 1
     parent = spec["parent"]
     fix = 'chown -R "$(stat -c %u:%g .)" .'
     inner = "cd %s || exit 1; tar xzf - && %s" % (parent, fix)
     if not game_is_lxc(ctx):
-        rc, _, err = run("sh -c '%s' < %s" % (inner, src), timeout=600)
+        rc, _, err = run("sh -c '%s' < %s" % (inner, shlex.quote(src)), timeout=600)
     elif _lxc_running(ctx["ctid"]):
-        rc, _, err = run(_in(ctx, "sh -c '%s'" % inner) + " < " + src, timeout=600)
+        rc, _, err = run(_in(ctx, "sh -c '%s'" % inner) + " < " + shlex.quote(src), timeout=600)
     else:
         root = _lxc_mount(ctx["ctid"])
         if not root:
             audit("[restore:%s] pct mount %s fehlgeschlagen" % (name, ctx["ctid"])); return 1
         try:
-            rc, _, err = run("cd %s || exit 1; tar xzf '%s' && %s" % (root + parent, src, fix), timeout=600)
+            rc, _, err = run("cd %s || exit 1; tar xzf %s && %s" % (root + parent, shlex.quote(src), fix), timeout=600)
         finally:
             _lxc_unmount(ctx["ctid"])
     if rc != 0:
-        audit("[restore:%s] FEHLGESCHLAGEN (rc=%s): %s" % (name, rc, (err or "")[:200])); return 1
+        audit("[restore:%s] FEHLGESCHLAGEN (rc=%s), Stand eventuell nur teilweise "
+              "eingespielt, Sicherung in vor-einspielen/: %s" % (name, rc, (err or "")[:200]))
+        return 1
     # Welt eines geloeschten Snapshots wieder in die Registry aufnehmen -> sofort startbar.
     if world and world not in ids and WORLD_ID_RE.match(world):
         w = load_worlds()
@@ -1871,14 +1948,14 @@ def cmd_restore(st, name, relfile, laufend=False):
         entry.setdefault("worlds", []).append({"id": world, "label": world.capitalize(), "created": now()})
         save_worlds(w)
         audit("[restore:%s] Welt '%s' wieder registriert" % (name, world))
+    _wartung_zurueck(st, name, vorher)
+    try:
+        save_state(st)
+    except OSError:
+        st["wartung"][name] = sperre
+        audit("[restore:%s] Eingespielt, Wartung konnte nicht aufgehoben werden" % name)
+        return 1
     audit("[restore:%s] %s eingespielt (Sicherung des Stands davor: vor-einspielen/)" % (name, relfile))
-    if neu_starten:
-        g = game_by_name(name)
-        game_start(g, world=welt_vorher)
-        slot = game_slot(st, name)
-        if slot is not None:
-            slot["since"] = time.time(); slot["start_versuch"] = time.time()
-        audit("[restore:%s] Server mit eingespieltem Stand wieder gestartet" % name)
     return 0
 
 HOCHLADEN_JE_TAG = 3
@@ -2379,10 +2456,27 @@ def game_in_wartung(st, name):
     """Wartungseintrag des Spiels oder None. Form: {'seit': unixzeit, 'grund': text}."""
     return (st.get("wartung") or {}).get(name)
 
-def set_game_wartung(st, name, an, grund=""):
+def _wartung_zurueck(st, name, vorher):
+    if vorher is None:
+        st["wartung"].pop(name, None)
+    else:
+        st["wartung"][name] = vorher
+
+def set_game_wartung(st, name, an, grund="", stand_geprueft=False, reparatur=False):
     """Wartung setzen oder aufheben. Anders als set_game_geschuetzt braucht es keinen Slot:
     ein schlafendes Spiel ist der Normalfall dieser Sperre, nicht ihre Ausnahme."""
     w = st.setdefault("wartung", {})
+    if (w.get(name) or {}).get("stand_pruefen") and an and reparatur:
+        # Die Reparaturwege (spielstand-verlauf --zurueckspielen, spiel-aktualisieren --zurueck,
+        # beide mit --reparatur) duerfen unter der Teilstand-Sperre arbeiten. Die Sperre bleibt
+        # stehen und wird nicht durch eine gewoehnliche ersetzt; aufheben nur mit --stand-geprueft.
+        # Updates ohne --reparatur bleiben abgelehnt, sie starten probeweise.
+        audit("[wartung:%s] Sperre 'Spielstand pruefen' besteht, bleibt" % name)
+        return True
+    if (w.get(name) or {}).get("stand_pruefen") and (an or not stand_geprueft):
+        audit("[wartung:%s] ABGELEHNT: Erst Spielstand pruefen, dann "
+              "--wartung-aus %s --stand-geprueft" % (name, name))
+        return False
     if an:
         w[name] = {"seit": time.time(), "grund": (grund or "Wartung").strip()}
     else:
@@ -4512,7 +4606,9 @@ def main():
             for j, b in enumerate(sys.argv):
                 if b == "--grund" and j+1 < len(sys.argv): grund = sys.argv[j+1]
             vorher = game_in_wartung(st, nm)
-            set_game_wartung(st, nm, an, grund)
+            if not set_game_wartung(st, nm, an, grund, stand_geprueft="--stand-geprueft" in sys.argv,
+                                    reparatur="--reparatur" in sys.argv):
+                sys.exit(4)
             save_state(st)
             if an:
                 audit("[cmd] %s in Wartung: %s. Weckversuche werden bis zum Ende der Wartung "

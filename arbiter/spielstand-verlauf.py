@@ -1000,7 +1000,7 @@ def cmd_zurueckspielen(spiel, sid, laufend=False, starten=False, trotz_modsatz=F
                               "lief": lief, "starten": starten, "stand": stand["id"]})
     # Wartung VOR dem Stoppen: sonst startet nach dem Stopp der Greeter, und ein Spieler,
     # der sofort neu verbindet, weckt den Server mitten ins Einspielen.
-    rc, out = _arbiter_cli("--wartung-an", spiel, "--grund", "Rollback auf Verlauf-Stand %s" % sid)
+    rc, out = _arbiter_cli("--wartung-an", spiel, "--reparatur", "--grund", "Rollback auf Verlauf-Stand %s" % sid)
     if rc != 0:
         log("ABGEBROCHEN: Wartung liess sich nicht setzen (%s)" % out[-200:])
         _merker_weg(spiel)

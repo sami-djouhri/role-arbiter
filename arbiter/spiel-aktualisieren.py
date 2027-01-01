@@ -1230,7 +1230,7 @@ def zurueck(name, ziel, mit_welt, live, probestart=True):
         return 1
     wartung_gesetzt = False
     try:
-        rc, out = arbiter("--wartung-an", name, "--grund", "Rueckweg laeuft (spiel-aktualisieren)")
+        rc, out = arbiter("--wartung-an", name, "--reparatur", "--grund", "Rueckweg laeuft (spiel-aktualisieren)")
         if rc != 0:
             sagen("%s: Wartung liess sich nicht setzen -> abgebrochen (%s)" % (name, out[-200:]))
             return 1

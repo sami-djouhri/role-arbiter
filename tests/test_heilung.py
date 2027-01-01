@@ -207,6 +207,133 @@ class EinspielenBeiLaufendemServer(unittest.TestCase):
         self.assertEqual(self.m.cmd_restore(self.st, "tg", "manuell/tg/andere-20261001-000000.tar.gz"), 4)
         self.assertEqual(self.m.aktionen, []); self.assertEqual(self.m.ansagen, [])
 
+    def test_sicherung_gescheitert_kein_entpacken_alte_welt_startet(self):
+        def sichern(name, world=None, topf=None, vorab=False):
+            self.assertEqual((name, world, topf), ("tg", "andere", "vor-einspielen"))
+            self.assertEqual(self.m.aktionen, [("stop", "tg")])
+            return 1
+        self.m.cmd_snapshot = sichern
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 1)
+        self.assertEqual(len(self.m.befehle), 1)
+        self.assertIn("-tzf", self.m.befehle[0])
+        self.assertEqual(self.m.aktionen, [("stop", "tg"), ("start", "tg", "aktiv")])
+
+    def test_einzelwelt_im_stillstand_bleibt_bei_sicherungsfehler_aus(self):
+        self.m.GAMES[0]["multi_world"] = False
+        self.m._game_running = lambda name: False
+        self.m.cmd_snapshot = lambda name, topf, vorab=False: 5
+        self.assertEqual(self.m.cmd_restore({}, "tg", "tg.tar.gz"), 1)
+        self.assertEqual(len(self.m.befehle), 1)
+        self.assertIn("-tzf", self.m.befehle[0])
+        self.assertEqual(self.m.aktionen, [])
+
+    def test_geloeschte_welt_sichert_aktive_welt_auch_bei_ausnahme_neustart(self):
+        def sichern(name, world, topf, vorab=False):
+            self.assertEqual((world, topf), ("aktiv", "vor-einspielen"))
+            raise OSError("Datentraeger voll")
+        self.m.cmd_snapshot = sichern
+        with self.assertRaisesRegex(OSError, "Datentraeger voll"):
+            self.m.cmd_restore(self.st, "tg", "deleted-alt.tar.gz", laufend=True)
+        self.assertEqual(len(self.m.befehle), 1)
+        self.assertIn("-tzf", self.m.befehle[0])
+        self.assertEqual(self.m.aktionen, [("stop", "tg"), ("start", "tg", "aktiv")])
+
+    def test_entpacken_gescheitert_sperrt_auch_naechsten_weckversuch(self):
+        def entpacken(cmd, timeout):
+            if "-tzf" in cmd:
+                return 0, "", ""
+            self.assertTrue(self.m.game_in_wartung(self.m.load_state(), "tg"))
+            return 2, "", "Archiv defekt"
+        self.m.run = entpacken
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 1)
+        self.assertEqual(self.m.aktionen, [("stop", "tg")])
+        self.assertEqual(self.m.cmd_start_game(self.m.load_state(), "tg"), "wartung")
+        self.assertTrue(any("Archiv defekt" in msg for msg in self.m.LOG))
+        self.assertTrue(any("teilweise" in msg for msg in self.m.LOG))
+
+    def test_start_waehrend_archivpruefung_bricht_ab(self):
+        zustand = iter([False, True])
+        self.m._game_running = lambda name: next(zustand)
+        self.assertEqual(self.m.cmd_restore({}, "tg", "andere.tar.gz"), 4)
+        self.assertEqual(self.m.aktionen, [])
+        self.assertEqual(len(self.m.befehle), 1)
+
+    def test_abbruch_waehrend_entpacken_bleibt_gesperrt(self):
+        def abbruch(cmd, timeout):
+            if "-tzf" in cmd:
+                return 0, "", ""
+            raise SystemExit(1)
+        self.m.run = abbruch
+        with self.assertRaises(SystemExit):
+            self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True)
+        self.assertEqual(self.m.aktionen, [("stop", "tg")])
+        self.assertEqual(self.m.cmd_start_game(self.m.load_state(), "tg"), "wartung")
+
+    def test_fremde_wartung_bleibt_erhalten(self):
+        self.m._game_running = lambda name: False
+        self.m.set_game_wartung(self.st, "tg", True, "Update")
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 0)
+        self.assertEqual(self.st["wartung"]["tg"]["grund"], "Update")
+        self.assertEqual(self.m.aktionen, [])
+
+    def test_update_kann_teilstand_weder_freigeben_noch_sperre_ersetzen(self):
+        self.m._game_running = lambda name: False
+        self.m.set_game_wartung(self.st, "tg", True, "Update")
+        self.m.run = lambda cmd, timeout: (2 if "tar xzf" in cmd else 0, "", "")
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 1)
+        st = self.m.load_state()
+        self.assertFalse(self.m.set_game_wartung(st, "tg", False))
+        self.assertFalse(self.m.set_game_wartung(st, "tg", True, "Folgeupdate"))
+        self.assertEqual(self.m.cmd_start_game(st, "tg"), "wartung")
+        self.assertTrue(self.m.set_game_wartung(st, "tg", False, stand_geprueft=True))
+        self.assertIsNone(self.m.game_in_wartung(st, "tg"))
+
+    def test_reparatur_darf_unter_teilstand_sperre_arbeiten(self):
+        st = {"games": {}, "wartung": {"tg": {"seit": 0, "stand_pruefen": True, "grund": "Teilstand"}}}
+        self.assertFalse(self.m.set_game_wartung(st, "tg", True, "Update"))
+        self.assertTrue(self.m.set_game_wartung(st, "tg", True, "Rollback", reparatur=True))
+        self.assertEqual(st["wartung"]["tg"]["grund"], "Teilstand")
+        self.assertTrue(st["wartung"]["tg"]["stand_pruefen"])
+        self.assertFalse(self.m.set_game_wartung(st, "tg", False))
+        self.assertEqual(self.m.cmd_start_game(st, "tg"), "wartung")
+
+    def test_sperre_nicht_speicherbar_keine_extraktion(self):
+        def voll(st):
+            raise OSError("voll")
+        self.m.save_state = voll
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 1)
+        self.assertFalse(any("tar xzf" in cmd for cmd in self.m.befehle))
+        self.assertEqual(self.m.aktionen, [("stop", "tg"), ("start", "tg", "aktiv")])
+
+    def test_stopp_unbestaetigt_keine_aenderung(self):
+        self.m.game_stop = lambda g: False
+        self.m.cmd_snapshot = lambda *a, **k: self.fail("Sicherung trotz Stoppfehler")
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 1)
+        self.assertEqual(self.m.aktionen, [])
+        self.assertEqual(len(self.m.befehle), 1)
+        self.assertIn("-tzf", self.m.befehle[0])
+
+    def test_registry_fehlt_neustart_versucht(self):
+        self.m._snap_ctx = lambda name: None
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 5)
+        self.assertEqual(self.m.aktionen, [("stop", "tg"), ("start", "tg", "aktiv")])
+
+    def test_startfehler_verdeckt_sicherungsausnahme_nicht(self):
+        def fehler(*args, **kwargs):
+            raise OSError("Start")
+        def sichern(*args, **kwargs):
+            raise OSError("Sicherung")
+        self.m.game_start = fehler
+        self.m.cmd_snapshot = sichern
+        with self.assertRaisesRegex(OSError, "Sicherung"):
+            self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True)
+
+    def test_neustart_gescheitert_keine_neue_startzeit(self):
+        self.m.game_start = lambda g, world: False
+        self.assertEqual(self.m.cmd_restore(self.st, "tg", "andere.tar.gz", laufend=True), 1)
+        self.assertEqual(self.st["games"]["tg"], {"since": 0})
+        self.assertIn("Stand eingespielt, Neustart FEHLGESCHLAGEN", self.m.LOG[-1])
+
     def test_mit_laufend_ansage_stopp_einspielen_start_mit_alter_welt(self):
         rc = self.m.cmd_restore(self.st, "tg", "manuell/tg/andere-20261001-000000.tar.gz", laufend=True)
         self.assertEqual(rc, 0)
@@ -215,6 +342,7 @@ class EinspielenBeiLaufendemServer(unittest.TestCase):
         self.assertIn("10 Sekunden", self.m.ansagen[1])
         self.assertEqual(self.m.aktionen, [("stop", "tg"), ("start", "tg", "aktiv")])
         self.assertTrue(any("tar xzf" in b for b in self.m.befehle))
+        self.assertFalse(self.m.game_in_wartung(self.m.load_state(), "tg"))
         # Der Stopp kommt vor dem Entpacken: sonst schriebe der Server ueber den Stand.
 
 

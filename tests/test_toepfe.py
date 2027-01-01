@@ -208,5 +208,45 @@ class Aufraeumen(unittest.TestCase):
         self.assertEqual(m._toepfe_einsortieren(), 0)     # zweimal ist harmlos
 
 
+
+class VorabSicherung(unittest.TestCase):
+    """Vor dem Rueckspielen: eine Welt, die die Pruefung nicht besteht, wird ungeprueft
+    gesichert; ohne Weltdateien entfaellt die Sicherung, beides ohne Abbruch."""
+    def setUp(self):
+        self.m = lade(); welten(self.m, "solo"); schreibe_welt(self.m, "solo")
+        self.laeufe = []
+
+    def _tar(self, gruende):
+        def tar(ctx, parent, items, dest, check="", shrink_max_pct=None, exclude=None):
+            self.laeufe.append(check)
+            g = gruende.pop(0)
+            self.m._SNAP_GRUND["grund"] = g
+            if g is None:
+                os.makedirs(os.path.dirname(dest), exist_ok=True); open(dest, "w").close()
+            return g is None
+        self.m._snap_tar = tar
+
+    def test_pruefung_rot_sichert_ungeprueft(self):
+        self._tar(["pruefung", None])
+        self.assertEqual(self.m.cmd_snapshot("tg", world="solo", topf="vor-einspielen", vorab=True), 0)
+        self.assertEqual(self.laeufe[1], "")
+        self.assertEqual(len(dateien(self.m, "vor-einspielen")), 1)
+
+    def test_pruefung_rot_ohne_vorab_bleibt_fehler(self):
+        self._tar(["pruefung"])
+        self.assertEqual(self.m.cmd_snapshot("tg", world="solo", topf="vor-einspielen"), 1)
+
+    def test_leere_welt_vorab_ok_ohne_datei(self):
+        self._tar(["leer"])
+        self.assertEqual(self.m.cmd_snapshot("tg", world="solo", topf="vor-einspielen", vorab=True), 0)
+        self.assertEqual(dateien(self.m, "vor-einspielen"), [])
+
+    def test_anderer_fehler_vorab_bleibt_fehler(self):
+        def tar(*a, **k):
+            self.m._SNAP_GRUND["grund"] = None
+            return False
+        self.m._snap_tar = tar
+        self.assertEqual(self.m.cmd_snapshot("tg", world="solo", topf="vor-einspielen", vorab=True), 1)
+
 if __name__ == "__main__":
     unittest.main()

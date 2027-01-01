@@ -141,6 +141,20 @@ class Annehmen(unittest.TestCase):
         with open(os.path.join(self.m.SPIELORT, "Worlds", "Greenleaf.wld"), "rb") as f:
             self.assertTrue(f.read().endswith(b"NEU"))
 
+    def test_defekte_gzip_pruefsumme_vor_stopp_abgelehnt(self):
+        a = tgz(os.path.join(self.tmp, "a.tar.gz"), [("Worlds/Greenleaf.wld", WLD)])
+        with open(a, "r+b") as f:
+            f.seek(-8, os.SEEK_END)
+            wert = f.read(1)[0]
+            f.seek(-8, os.SEEK_END)
+            f.write(bytes([wert ^ 1]))
+        self.m._valid_snapfile = lambda *args: a
+        self.m._game_running = lambda name: True
+        self.m.ankuendigen = lambda *args: self.fail("Ansage trotz defektem Archiv")
+        self.m.game_stop = lambda *args: self.fail("Stopp trotz defektem Archiv")
+        self.assertEqual(self.m.cmd_restore({}, "tg", "greenleaf.tar.gz", laufend=True), 1)
+        self.assertIn("Archiv nicht lesbar", self.m.LOG[-1])
+
     def test_liste_zeigt_den_topf(self):
         a = tgz(os.path.join(self.tmp, "a.tar.gz"), [("Worlds/Greenleaf.wld", WLD)])
         rc, aus = importiere(self.m, "tg", a)
